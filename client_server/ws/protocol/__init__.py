@@ -1,3 +1,5 @@
+"""Compatibility shim for ``client_server.ws.protocol``."""
+
 from client_server.ws.protocol.client import PolicyEvalClient, PolicyEvalClientConfig
 from client_server.ws.protocol.codec import decode_envelope, decode_frame, encode_frame
 from client_server.ws.protocol.exceptions import (
