@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from websockets.asyncio.server import ServerConnection
+from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
 from client_server.ws.core.exceptions import ErrorCode, WsError
@@ -131,7 +132,7 @@ class SimWsServer:
     def _handle_http_request(
         self, _connection: ServerConnection, request: Request
     ) -> Response | None:
-        """Serve ``/healthz`` and ``/readyz`` directly on the asyncio I/O thread."""
+        """Serve ``/healthz``, ``/readyz``, and plain HTTP browser hits on the I/O thread."""
         path = urlsplit(request.path).path
         if path == "/healthz":
             health = self._build_health_payload()
@@ -141,6 +142,32 @@ class SimWsServer:
             health = self._build_health_payload()
             status = 200 if (health["ok"] and health["ready"]) else 503
             return json_http_response(status, health)
+        if path == "/favicon.ico":
+            return Response(204, "No Content", Headers([]), b"")
+        upgrade = (request.headers.get("Upgrade") or "").lower()
+        if upgrade != "websocket":
+            if path in ("", "/"):
+                return json_http_response(
+                    200,
+                    {
+                        "service": self.config.server_name,
+                        "protocol_version": SIM_PROTOCOL_VERSION,
+                        "ws_url": self.url,
+                        "endpoints": {
+                            "healthz": "/healthz",
+                            "readyz": "/readyz",
+                        },
+                        "health": self._build_health_payload(),
+                    },
+                )
+            return json_http_response(
+                404,
+                {
+                    "error": "not_found",
+                    "path": path,
+                    "hint": "Connect with a WebSocket client (SimClient) or query /healthz and /readyz.",
+                },
+            )
         return None
 
     async def _call_sim(self, fn: Any, *args: Any, **kwargs: Any) -> Any:

@@ -533,6 +533,17 @@ class SimServiceMainThreadTests(unittest.TestCase):
                 self.assertEqual(code_r, 200)
                 self.assertTrue(body_r["ready"])
 
+                # Browser root / favicon / unknown plain HTTP hits return clean status codes
+                code_root, body_root = _http_get_json(f"{self.server.http_base_url}/")
+                self.assertEqual(code_root, 200)
+                self.assertIn("health", body_root)
+                with urllib.request.urlopen(
+                    f"{self.server.http_base_url}/favicon.ico", timeout=2.0
+                ) as fav_resp:
+                    self.assertEqual(fav_resp.status, 204)
+                code_404, _ = _http_get_json(f"{self.server.http_base_url}/nope")
+                self.assertEqual(code_404, 404)
+
                 # Readiness flips to 503 when not ready, healthz flips to 503 when crashed
                 self.handler.ready = False
                 code_r2, _ = _http_get_json(f"{self.server.http_base_url}/readyz")
