@@ -106,27 +106,55 @@ class FakeSimHandler:
 
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         self._record_thread("create_session")
+        raw_tasks = params.get("tasks")
         task_name = params.get("task_name", "")
-        if task_name == "missing_task":
-            raise WsError(ErrorCode.TASK_NOT_FOUND, f"unknown task: {task_name}")
-        num_envs = int(params.get("num_envs") or 2)
+        if raw_tasks is not None:
+            if isinstance(raw_tasks, str):
+                n_req = int(params.get("num_envs") or 2)
+                task_names = [raw_tasks] * n_req
+            elif isinstance(raw_tasks, dict):
+                task_names = []
+                for k, cnt in raw_tasks.items():
+                    task_names.extend([str(k)] * int(cnt))
+            else:
+                task_names = [str(t) for t in raw_tasks]
+            task_name = task_names[0]
+            num_envs = len(task_names)
+        else:
+            num_envs = int(params.get("num_envs") or 2)
+            task_names = [task_name] * num_envs
+        if any(t == "missing_task" for t in task_names):
+            raise WsError(ErrorCode.TASK_NOT_FOUND, f"unknown task: {task_names}")
         if num_envs > 8:
             raise WsError(
                 ErrorCode.CAPACITY_EXCEEDED, f"num_envs={num_envs} exceeds max 8"
             )
         if self.session is not None and not params.get("force", False):
             raise WsError(ErrorCode.SLOT_BUSY, "session already active")
+        raw_max = params.get("max_steps")
+        if raw_max is None:
+            max_steps_per_env = [5] * num_envs
+        elif isinstance(raw_max, int):
+            max_steps_per_env = [raw_max] * num_envs
+        elif isinstance(raw_max, dict):
+            max_steps_per_env = [int(raw_max.get(t, 5)) for t in task_names]
+        else:
+            max_steps_per_env = [int(v) for v in raw_max]
         sid = f"sess-{uuid4().hex[:8]}"
         self.session = {
             "session_id": sid,
             "task_name": task_name,
+            "task_names": task_names,
+            "is_heterogeneous": len(set(task_names)) > 1,
             "env_cfg_type": params.get("env_cfg_type") or "default_cfg",
             "num_envs": num_envs,
             "action_type": params.get("action_type", "joint"),
             "reward_mode": params.get("reward_mode", "progress_delta"),
             "image_encoding": params.get("image_encoding", "raw"),
             "jpeg_quality": int(params.get("jpeg_quality", 95)),
-            "max_steps": int(params.get("max_steps") or 5),
+            "max_steps": max(max_steps_per_env),
+            "max_steps_per_env": max_steps_per_env,
+            "auto_reset": bool(params.get("auto_reset", False)),
         }
         self.batch_id = None
         return dict(self.session)
@@ -175,6 +203,37 @@ class FakeSimHandler:
         self._record_thread("reset")
         sess = self._require_session(session_id)
         n = sess["num_envs"]
+        env_ids = params.get("env_ids")
+        if env_ids is not None:
+            bid = self._require_batch(params.get("batch_id"))
+            ids = [int(i) for i in env_ids]
+            seeds = params.get("seeds") or [500 + i for i in ids]
+            if len(seeds) != len(ids):
+                raise WsError(ErrorCode.INVALID_FRAME, "seeds length mismatch")
+            new_ep_ids = []
+            for idx, seed in zip(ids, seeds):
+                self.seeds[idx] = int(seed)
+                self.step_counts[idx] = 0
+                self.dones[idx] = False
+                self.progress[idx] = 0.0
+                ep_id = f"ep-{idx}-{uuid4().hex[:6]}"
+                self.episode_ids[idx] = ep_id
+                new_ep_ids.append(ep_id)
+            return {
+                "session_id": session_id,
+                "batch_id": bid,
+                "is_partial": True,
+                "env_ids": ids,
+                "episode_ids": new_ep_ids,
+                "all_episode_ids": list(self.episode_ids),
+                "task_names": [sess["task_names"][i] for i in ids],
+                "seeds": [int(s) for s in seeds],
+                "layout_ids": [None] * len(ids),
+                "observations": [self._make_obs(i, 0) for i in ids],
+                "state_digests": [f"digest-{s}" for s in seeds],
+                "instructions": [f"do {sess['task_names'][i]}" for i in ids],
+                "infos": [{"env_idx": i, "seed": int(s)} for i, s in zip(ids, seeds)],
+            }
         seeds = params.get("seeds") or list(range(100, 100 + n))
         if len(seeds) != n:
             raise WsError(ErrorCode.INVALID_FRAME, "seeds length mismatch")
@@ -187,12 +246,16 @@ class FakeSimHandler:
         return {
             "session_id": session_id,
             "batch_id": self.batch_id,
+            "is_partial": False,
+            "env_ids": list(range(n)),
             "episode_ids": list(self.episode_ids),
+            "all_episode_ids": list(self.episode_ids),
+            "task_names": list(sess["task_names"]),
             "seeds": list(self.seeds),
             "layout_ids": [None] * n,
             "observations": [self._make_obs(i, 0) for i in range(n)],
             "state_digests": [f"digest-{s}" for s in self.seeds],
-            "instructions": ["pick up block"] * n,
+            "instructions": [f"do {t}" for t in sess["task_names"]],
             "infos": [{"seed": s} for s in self.seeds],
         }
 
@@ -205,12 +268,15 @@ class FakeSimHandler:
                 ErrorCode.INVALID_ACTION,
                 f"expected finite actions of shape ({n}, 4), got {arr.shape}",
             )
-        max_steps = self.session["max_steps"]
+        max_steps_per_env = self.session["max_steps_per_env"]
         mode = self.session["reward_mode"]
+        auto_reset = bool(self.session.get("auto_reset", False))
         rewards: list[float] = []
         terminated: list[bool] = []
         truncated: list[bool] = []
         breakdowns: list[dict[str, Any]] = []
+        infos: list[dict[str, Any]] = []
+        observations: list[dict[str, Any]] = []
         for i in range(n):
             if self.dones[i]:
                 rewards.append(0.0)
@@ -228,6 +294,8 @@ class FakeSimHandler:
                         "delta_penalty": 0.0,
                     }
                 )
+                observations.append(self._make_obs(i, self.step_counts[i]))
+                infos.append({})
                 continue
             self.step_counts[i] += 1
             prev_p = self.progress[i]
@@ -236,7 +304,7 @@ class FakeSimHandler:
             self.progress[i] = new_p
             dp = new_p - prev_p
             goal_ok = new_p >= 1.0 - 1e-6
-            trunc = (not goal_ok) and (self.step_counts[i] >= max_steps)
+            trunc = (not goal_ok) and (self.step_counts[i] >= max_steps_per_env[i])
             self.dones[i] = goal_ok or trunc
             if mode == "progress_delta":
                 r = dp
@@ -259,18 +327,30 @@ class FakeSimHandler:
                     "delta_penalty": 0.0,
                 }
             )
+            obs_i = self._make_obs(i, self.step_counts[i])
+            info_i: dict[str, Any] = {}
+            if self.dones[i] and auto_reset:
+                info_i["final_observation"] = obs_i
+                info_i["auto_reset"] = True
+                self.step_counts[i] = 0
+                self.progress[i] = 0.0
+                self.dones[i] = False
+                self.episode_ids[i] = f"ep-{i}-auto-{uuid4().hex[:6]}"
+                obs_i = self._make_obs(i, 0)
+            observations.append(obs_i)
+            infos.append(info_i)
         return {
             "session_id": self.session["session_id"],
             "batch_id": self.batch_id,
             "episode_ids": list(self.episode_ids),
             "step_counts": list(self.step_counts),
-            "observations": [self._make_obs(i, self.step_counts[i]) for i in range(n)],
+            "observations": observations,
             "rewards": rewards,
             "terminated": terminated,
             "truncated": truncated,
-            "dones": list(self.dones),
+            "dones": [t or tr for t, tr in zip(terminated, truncated)],
             "reward_breakdown": breakdowns,
-            "infos": [{} for _ in range(n)],
+            "infos": infos,
         }
 
     def step(
@@ -689,6 +769,70 @@ class SimServiceAsyncProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
             await server2.stop()
+
+    async def test_heterogeneous_tasks_partial_reset_and_auto_reset_jpeg_decode(
+        self,
+    ) -> None:
+        handler = FakeSimHandler()
+        server = SimWsServer(handler, SimServerConfig(host="127.0.0.1", port=0))
+        await server.start()
+        client = AsyncSimClient(
+            SimClientConfig(url=server.url, request_timeout_s=5.0),
+            status_fn=lambda *_args: None,
+        )
+        await client.connect()
+        try:
+            # Quota dict + per-task max_steps + JPEG + auto_reset=False
+            sess = await client.create_session(
+                tasks={"task_a": 2, "task_b": 1},
+                max_steps={"task_a": 2, "task_b": 5},
+                image_encoding="jpeg",
+            )
+            self.assertEqual(sess["num_envs"], 3)
+            self.assertEqual(sess["task_names"], ["task_a", "task_a", "task_b"])
+            self.assertEqual(sess["max_steps_per_env"], [2, 2, 5])
+            self.assertTrue(sess["is_heterogeneous"])
+
+            rst = await client.reset(seeds=[10, 11, 12])
+            orig_batch = rst["batch_id"]
+            orig_eps = list(rst["episode_ids"])
+            self.assertEqual(client.batch_id, orig_batch)
+
+            # Step once, then partial reset slot 0 ONLY
+            await client.step(np.full((3, 4), 0.25, dtype=np.float32))
+            prst = await client.reset(env_ids=[0], seeds=[999])
+            self.assertEqual(client.batch_id, orig_batch)
+            self.assertTrue(prst["is_partial"])
+            self.assertEqual(prst["env_ids"], [0])
+            self.assertEqual(len(prst["observations"]), 1)
+            self.assertIsInstance(
+                prst["observations"][0]["vision"]["head_cam"]["color"], np.ndarray
+            )
+            self.assertNotEqual(prst["all_episode_ids"][0], orig_eps[0])
+            self.assertEqual(prst["all_episode_ids"][1], orig_eps[1])
+            self.assertEqual(prst["all_episode_ids"][2], orig_eps[2])
+
+            # Test auto_reset=True decodes JPEG final_observation in infos
+            await client.create_session(
+                tasks=["task_a", "task_b"],
+                max_steps=[1, 5],
+                image_encoding="jpeg",
+                auto_reset=True,
+                force=True,
+            )
+            await client.reset(seeds=[1, 2])
+            step_res = await client.step(np.full((2, 4), 0.1, dtype=np.float32))
+            self.assertTrue(step_res["truncated"][0])
+            self.assertFalse(step_res["truncated"][1])
+            self.assertTrue(step_res["infos"][0].get("auto_reset"))
+            final_obs = step_res["infos"][0]["final_observation"]
+            final_img = final_obs["vision"]["head_cam"]["color"]
+            self.assertIsInstance(final_img, np.ndarray)
+            self.assertEqual(final_img.shape, (16, 20, 3))
+            self.assertGreater(int(final_img[0, 0, 0]), 200)
+        finally:
+            await client.close()
+            await server.stop()
 
 
 if __name__ == "__main__":

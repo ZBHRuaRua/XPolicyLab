@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -32,7 +32,43 @@ def _decode_step_or_reset_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if inter is not None:
         for step_obs in inter:
             decode_obs_images(step_obs)
+    infos = payload.get("infos")
+    if isinstance(infos, list):
+        for info in infos:
+            if isinstance(info, dict) and info.get("final_observation") is not None:
+                decode_obs_images(info["final_observation"])
     return payload
+
+
+def _serialize_tasks_arg(
+    tasks: str | Sequence[str] | Mapping[str, int],
+) -> str | list[str] | dict[str, int]:
+    if isinstance(tasks, str):
+        return tasks
+    if isinstance(tasks, Mapping):
+        return {str(k): int(v) for k, v in tasks.items()}
+    if isinstance(tasks, Sequence):
+        return [str(t) for t in tasks]
+    raise TypeError(
+        f"tasks must be str, sequence of str, or mapping[str, int], got {type(tasks).__name__}"
+    )
+
+
+def _serialize_max_steps_arg(
+    max_steps: int | Sequence[int] | Mapping[str, int],
+) -> int | list[int] | dict[str, int]:
+    if isinstance(max_steps, bool):
+        raise TypeError("max_steps must not be bool")
+    if isinstance(max_steps, int):
+        return int(max_steps)
+    if isinstance(max_steps, Mapping):
+        return {str(k): int(v) for k, v in max_steps.items()}
+    if isinstance(max_steps, Sequence) and not isinstance(max_steps, (str, bytes)):
+        return [int(v) for v in max_steps]
+    raise TypeError(
+        "max_steps must be int, sequence of int, or mapping[str, int], "
+        f"got {type(max_steps).__name__}"
+    )
 
 
 @dataclass
@@ -124,33 +160,39 @@ class AsyncSimClient:
     async def create_session(
         self,
         *,
-        task_name: str,
+        tasks: str | Sequence[str] | Mapping[str, int] | None = None,
+        task_name: str | None = None,
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
         action_type: str = "joint",
         reward_mode: str = "progress_delta",
         image_encoding: str = "raw",
         jpeg_quality: int = 95,
-        max_steps: int | None = None,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        auto_reset: bool = False,
         output_subdir: str | None = None,
         force: bool = False,
         extra: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "task_name": task_name,
             "action_type": action_type,
             "reward_mode": reward_mode,
             "image_encoding": image_encoding,
             "jpeg_quality": int(jpeg_quality),
+            "auto_reset": bool(auto_reset),
             "force": bool(force),
         }
+        if tasks is not None:
+            payload["tasks"] = _serialize_tasks_arg(tasks)
+        if task_name is not None:
+            payload["task_name"] = task_name
         if env_cfg_type is not None:
             payload["env_cfg_type"] = env_cfg_type
         if num_envs is not None:
             payload["num_envs"] = int(num_envs)
         if max_steps is not None:
-            payload["max_steps"] = int(max_steps)
+            payload["max_steps"] = _serialize_max_steps_arg(max_steps)
         if output_subdir is not None:
             payload["output_subdir"] = output_subdir
         if extra is not None:
@@ -190,37 +232,53 @@ class AsyncSimClient:
     async def reset(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         seeds: Sequence[int] | None = None,
         layout_ids: Sequence[str | None] | None = None,
-        max_steps: int | None = None,
-        record_video: bool = False,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        record_video: bool | None = None,
+        hard_reset: bool = False,
         video_tag: str | None = None,
         session_id: str | None = None,
+        batch_id: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         sid = self._resolve_session_id(session_id)
-        payload: dict[str, Any] = {
-            "session_id": sid,
-            "record_video": bool(record_video),
-        }
+        is_partial = env_ids is not None
+        payload: dict[str, Any] = {"session_id": sid}
+        if record_video is not None:
+            payload["record_video"] = bool(record_video)
+        elif not is_partial:
+            payload["record_video"] = False
+        if is_partial:
+            payload["env_ids"] = [int(i) for i in env_ids]
+            bid = batch_id if batch_id is not None else self.batch_id
+            if bid is not None:
+                payload["batch_id"] = bid
+        if hard_reset:
+            payload["hard_reset"] = True
         if seeds is not None:
             payload["seeds"] = [int(s) for s in seeds]
         if layout_ids is not None:
             payload["layout_ids"] = list(layout_ids)
         if max_steps is not None:
-            payload["max_steps"] = int(max_steps)
+            payload["max_steps"] = _serialize_max_steps_arg(max_steps)
         if video_tag is not None:
             payload["video_tag"] = video_tag
         resp = await self._rpc.request(
             SimMessageType.RESET.value,
             payload,
             session_id=sid,
-            step=0,
+            batch_id=payload.get("batch_id"),
+            step=self._step_counter if is_partial else 0,
             timeout_s=timeout_s,
         )
         result = dict(resp.payload)
-        self.batch_id = result.get("batch_id")
-        self._step_counter = 0
+        if not is_partial:
+            self.batch_id = result.get("batch_id")
+            self._step_counter = 0
+        elif result.get("batch_id") is not None:
+            self.batch_id = result.get("batch_id")
         if self.config.auto_decode_images:
             await asyncio.to_thread(_decode_step_or_reset_payload, result)
         return result
