@@ -1145,6 +1145,133 @@ class TestUnifiedTrainEvalAndObserve(unittest.IsolatedAsyncioTestCase):
             await client.close()
             await server.stop()
 
+    async def test_session_mode_tracking_preserves_active_eval_across_many_sessions(
+        self,
+    ) -> None:
+        class _MultiSessionHandler(ObservableFakeSimHandler):
+            def __init__(self) -> None:
+                super().__init__()
+                self.sessions: dict[str, dict[str, Any]] = {}
+
+            def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+                sid = f"multi-{len(self.sessions) + 1}"
+                sess = {
+                    "session_id": sid,
+                    "task_name": params.get("task_name", "align_blocks"),
+                    "task_names": [params.get("task_name", "align_blocks")],
+                    "num_envs": 1,
+                    "mode": params.get("mode", "train"),
+                }
+                self.sessions[sid] = sess
+                return dict(sess)
+
+            def close_session(self, session_id: str) -> dict[str, Any]:
+                self.sessions.pop(session_id, None)
+                return {"ok": True, "session_id": session_id}
+
+            def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "session_id": session_id,
+                    "batch_id": f"b-{session_id}",
+                    "is_partial": False,
+                    "env_ids": [0],
+                    "episode_ids": [f"ep-{session_id}"],
+                    "all_episode_ids": [f"ep-{session_id}"],
+                    "task_names": ["align_blocks"],
+                    "seeds": [1],
+                    "layout_ids": [None],
+                    "observations": [{"env_idx": 0}],
+                    "state_digests": ["d"],
+                    "instructions": ["do"],
+                    "infos": [{"env_idx": 0}],
+                }
+
+            def step(
+                self, session_id: str, actions: Any, *, batch_id: str | None = None
+            ) -> dict[str, Any]:
+                return {
+                    "session_id": session_id,
+                    "batch_id": batch_id or f"b-{session_id}",
+                    "episode_ids": [f"ep-{session_id}"],
+                    "step_counts": [1],
+                    "observations": [{"env_idx": 0}],
+                    "rewards": [0.9],
+                    "terminated": [False],
+                    "truncated": [False],
+                    "dones": [False],
+                    "reward_breakdown": [{"progress": 0.9}],
+                    "infos": [{"env_idx": 0}],
+                }
+
+        # 1) Active eval session survives >64 subsequent train session creations without clear()
+        handler = _MultiSessionHandler()
+        server = SimWsServer(handler, SimServerConfig(host="127.0.0.1", port=0))
+        await server.start()
+        client = AsyncSimClient(
+            SimClientConfig(url=server.url, request_timeout_s=5.0),
+            status_fn=lambda *_args: None,
+        )
+        await client.connect()
+        try:
+            eval_sess = await client.create_session(
+                task_name="align_blocks", num_envs=1, mode="eval"
+            )
+            eval_sid = eval_sess["session_id"]
+            await client.reset(session_id=eval_sid, seeds=[1])
+
+            for _ in range(70):
+                await client.create_session(
+                    task_name="align_blocks", num_envs=1, mode="train"
+                )
+
+            step_eval = await client.step(
+                np.zeros((1, 4), dtype=np.float32), session_id=eval_sid
+            )
+            self.assertNotIn("rewards", step_eval)
+            self.assertNotIn("reward_breakdown", step_eval)
+        finally:
+            await client.close()
+            await server.stop()
+
+        # 2) LRU keeps touched active eval session alive even when cap is small
+        handler2 = _MultiSessionHandler()
+        server2 = SimWsServer(
+            handler2,
+            SimServerConfig(host="127.0.0.1", port=0, max_tracked_session_modes=3),
+        )
+        await server2.start()
+        client2 = AsyncSimClient(
+            SimClientConfig(url=server2.url, request_timeout_s=5.0),
+            status_fn=lambda *_args: None,
+        )
+        await client2.connect()
+        try:
+            eval_sid2 = (
+                await client2.create_session(
+                    task_name="align_blocks", num_envs=1, mode="eval"
+                )
+            )["session_id"]
+            await client2.reset(session_id=eval_sid2, seeds=[1])
+
+            for _ in range(5):
+                # Touch active eval session as new short sessions arrive
+                step_eval2 = await client2.step(
+                    np.zeros((1, 4), dtype=np.float32), session_id=eval_sid2
+                )
+                self.assertNotIn("rewards", step_eval2)
+                await client2.create_session(
+                    task_name="align_blocks", num_envs=1, mode="train"
+                )
+
+            step_final = await client2.step(
+                np.zeros((1, 4), dtype=np.float32), session_id=eval_sid2
+            )
+            self.assertNotIn("rewards", step_final)
+            self.assertLessEqual(len(server2._session_modes), 3)
+        finally:
+            await client2.close()
+            await server2.stop()
+
 
 class TestLockFreeObserveAndEvalRunner(unittest.TestCase):
     def _start_main_thread_server(

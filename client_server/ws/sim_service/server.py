@@ -9,7 +9,8 @@ import logging
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -96,6 +97,7 @@ class SimServerConfig:
     strip_rewards_in_eval: bool = True
     auth_token: str | None = None
     allowed_methods: tuple[str, ...] | None = None
+    max_tracked_session_modes: int = 4096
 
     def __post_init__(self) -> None:
         self.ws_ping_interval_s = normalize_ws_ping(
@@ -107,6 +109,11 @@ class SimServerConfig:
         if self.allowed_methods is not None:
             self.allowed_methods = tuple(
                 message_type_str(m) for m in self.allowed_methods
+            )
+        if self.max_tracked_session_modes < 1:
+            raise ValueError(
+                "max_tracked_session_modes must be >= 1, "
+                f"got {self.max_tracked_session_modes!r}"
             )
 
 
@@ -128,7 +135,9 @@ class SimWsServer:
     auth_hook: Callable[[RpcFrame, ServerConnection | None], None] | None = None
     _rpc: WsRpcServer = field(init=False, repr=False)
     _sim_lock: asyncio.Lock | None = field(default=None, init=False, repr=False)
-    _session_modes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _session_modes: OrderedDict[str, str] = field(
+        default_factory=OrderedDict, init=False, repr=False
+    )
     _authed_connections: set[int] = field(default_factory=set, init=False, repr=False)
     _started_at: float = field(default_factory=time.monotonic, init=False)
     _bg_loop: asyncio.AbstractEventLoop | None = field(
@@ -200,7 +209,50 @@ class SimWsServer:
     def _on_disconnect(self, websocket: ServerConnection) -> None:
         self._authed_connections.discard(id(websocket))
 
+    def _touch_session(self, session_id: str) -> None:
+        if session_id in self._session_modes:
+            self._session_modes.move_to_end(session_id)
+
+    def _record_session_mode(
+        self,
+        session_id: str,
+        mode: str,
+        create_result: Mapping[str, Any] | None = None,
+    ) -> None:
+        if isinstance(create_result, Mapping):
+            for key in ("closed_session_id", "replaced_session_id"):
+                closed_sid = create_result.get(key)
+                if isinstance(closed_sid, str) and closed_sid != session_id:
+                    self._session_modes.pop(closed_sid, None)
+            closed_many = create_result.get("closed_session_ids")
+            if isinstance(closed_many, (list, tuple, set)):
+                for closed_sid in closed_many:
+                    if isinstance(closed_sid, str) and closed_sid != session_id:
+                        self._session_modes.pop(closed_sid, None)
+
+        if hasattr(self.handler, "get_health"):
+            try:
+                health = self.handler.get_health() or {}
+            except Exception:
+                health = {}
+            active_many = health.get("active_session_ids")
+            if isinstance(active_many, (list, tuple, set)):
+                alive = {str(s) for s in active_many} | {session_id}
+                for stale_sid in [s for s in self._session_modes if s not in alive]:
+                    self._session_modes.pop(stale_sid, None)
+
+        self._session_modes[session_id] = mode
+        self._session_modes.move_to_end(session_id)
+        while len(self._session_modes) > self.config.max_tracked_session_modes:
+            self._session_modes.popitem(last=False)
+
     def _is_eval_session(self, session_id: str) -> bool:
+        get_mode = getattr(self.handler, "get_session_mode", None)
+        if callable(get_mode):
+            handler_mode = get_mode(session_id)
+            if handler_mode is not None:
+                return str(handler_mode) == "eval"
+        self._touch_session(session_id)
         return self._session_modes.get(session_id) == "eval"
 
     @property
@@ -382,9 +434,7 @@ class SimWsServer:
             if "session_id" in res:
                 sid = str(res["session_id"])
                 reply.session_id = sid
-                if len(self._session_modes) >= 64:
-                    self._session_modes.clear()
-                self._session_modes[sid] = str(res["mode"])
+                self._record_session_mode(sid, str(res["mode"]), res)
             return reply
 
         if mtype == SimMessageType.CLOSE_SESSION.value:
@@ -399,6 +449,7 @@ class SimWsServer:
 
         if mtype == SimMessageType.RESET.value:
             sid = self._require_session_id(frame)
+            self._touch_session(sid)
             params = dict(frame.payload)
             params.pop("session_id", None)
             start = time.perf_counter()
