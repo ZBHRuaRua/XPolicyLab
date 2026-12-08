@@ -7,6 +7,7 @@ from enum import Enum
 from client_server.ws.core.exceptions import ErrorCode
 
 SIM_PROTOCOL_VERSION = "1.0"
+VALID_SESSION_MODES = ("train", "eval")
 
 
 class SimMessageType(str, Enum):
@@ -28,6 +29,8 @@ class SimMessageType(str, Enum):
     STEP_RESULT = "step_result"
     STEP_CHUNK = "step_chunk"
     STEP_CHUNK_RESULT = "step_chunk_result"
+    OBSERVE = "observe"
+    OBSERVE_RESULT = "observe_result"
     SCORE = "score"
     SCORE_RESULT = "score_result"
     FINISH = "finish"
@@ -50,6 +53,7 @@ SIM_REQUEST_RESPONSE_PAIRS: dict[str, str] = {
     SimMessageType.RESET.value: SimMessageType.RESET_RESULT.value,
     SimMessageType.STEP.value: SimMessageType.STEP_RESULT.value,
     SimMessageType.STEP_CHUNK.value: SimMessageType.STEP_CHUNK_RESULT.value,
+    SimMessageType.OBSERVE.value: SimMessageType.OBSERVE_RESULT.value,
     SimMessageType.SCORE.value: SimMessageType.SCORE_RESULT.value,
     SimMessageType.FINISH.value: SimMessageType.FINISH_RESULT.value,
     SimMessageType.ABORT.value: SimMessageType.ABORT_RESULT.value,
@@ -66,4 +70,6 @@ SIM_ERROR_CODES = {
     "SimulatorCrashed": ErrorCode.SIMULATOR_CRASHED,
     "EnvTimeout": ErrorCode.ENV_TIMEOUT,
     "CapacityExceeded": ErrorCode.CAPACITY_EXCEEDED,
+    "Unauthorized": ErrorCode.UNAUTHORIZED,
+    "UnsupportedOperation": ErrorCode.UNSUPPORTED_OPERATION,
 }

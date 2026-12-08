@@ -36,6 +36,7 @@ Start here for repo-level concepts and integration steps. For install commands, 
 - [Quick Start](#-quick-start)
 - [Common Workflow](#-common-workflow)
 - [Deployment Flow](#-deployment-flow)
+- [Unified RL & Evaluation (`sim_service`)](#-unified-rl--evaluation-sim_service)
 - [Standard Data Formats](#-standard-data-formats)
   - [Decode only through `decode_image_bit`](#decode-only-through-decode_image_bit)
   - [Official LeRobot conversion](#official-lerobot-conversion)
@@ -331,6 +332,88 @@ bash setup_eval_env_client.sh \
 - unset or `sim`: real simulator-backed evaluation, when the integration is installed.
 - `debug`: offline wiring check — no Isaac, no robot, just shapes and IO.
 - `real`: real-robot client path, where the hardware integration exists.
+
+
+
+## 🔁 Unified RL & Evaluation (`sim_service`)
+
+Alongside the existing `policy_service` transport (which stays untouched for RoboTwin, real-robot evaluation, and legacy workflows), XPolicyLab provides an **ENV-as-Server** WebSocket protocol under `client_server.ws.sim_service` that shares the same `client_server.ws.core` transport core (msgpack-numpy codec, keepalive heartbeats, idempotent retries, and restart detection).
+
+In this mode, the **simulator runs as a WebSocket + HTTP (`/healthz`, `/readyz`) server (`SimWsServer`)**, while both **RL trainers** and **policy evaluation runners** connect as lightweight clients (`SimClient` / `AsyncSimClient`) from their own Python environments with zero simulator dependencies.
+
+### 1. RL Training (`SimClient` / `AsyncSimClient`)
+
+```python
+from client_server.ws.sim_service import SimClient
+
+with SimClient("ws://127.0.0.1:19100") as client:
+    caps = client.capabilities()
+    sess = client.create_session(
+        tasks={"align_blocks": 2, "cover_blocks": 2},
+        env_cfg_type="arx_x5",
+        mode="train",                 # "train" returns rewards; "eval" strips rewards from step/observe
+        reward_mode="progress_delta", # "progress_delta" | "progress" | "sparse"
+        image_encoding="raw",         # "raw" (same-machine lossless) | "jpeg" (auto-decoded on client)
+        auto_reset=False,
+    )
+    rst = client.reset(seeds=[100, 101, 102, 103])
+    obs = rst["observations"]
+
+    res = client.step(actions)
+    # Multi-step chunk execution (reduces network round-trips for VLA / diffusion policies):
+    chunk_res = client.step_chunk(action_chunks, return_intermediate_obs=False)
+    # Lock-free live snapshot (safe to call concurrently from another system/thread during step_chunk):
+    live = client.observe()
+
+    fin = client.finish()
+    client.close_session()
+```
+
+### 2. Next-Gen Policies (`agent.py` Minimal 2-Function Contract)
+
+New policies and multi-system AgentLoops no longer need to split out `model.py` or launch a `PolicyServer`. Put a single `policy/<POLICY>/agent.py` implementing two functions (plus an optional `close_policy(ctx)` cleanup hook):
+
+```python
+# policy/<POLICY>/agent.py
+def init_policy(cfg: dict):
+    # Called ONCE before episodes start: load weights, spin up System 1/2, or connect to vLLM/API
+    return ctx
+
+def eval_one_episode(TASK_ENV, ctx):
+    # Full freedom inside the episode; interact with the environment only through TASK_ENV
+    while not TASK_ENV.is_episode_end():
+        obs = TASK_ENV.get_obs()               # Zero-RPC local cache
+        actions = run_policy(ctx, obs)
+        TASK_ENV.take_action_chunk(actions)    # Or take_action / take_action_batch
+        # Concurrent observer systems may also call TASK_ENV.observe() during chunk execution
+
+def close_policy(ctx):  # optional
+    ...
+```
+
+The examiner passes a restricted single-episode shell (`RemoteTaskEnv`) as `TASK_ENV`:
+- **Exposed**: cached queries (`get_obs`, `get_obs_batch`, `is_episode_end`, `get_running_env_idx_list`), live lock-free `observe` / `observe_batch`, execution (`take_action`, `take_action_batch`, `take_action_chunk`, `take_action_chunk_batch`), and read-only metadata (`num_envs`, `task_name`, `action_type`, `robot_action_dim_info`, `deploy_cfg`).
+- **Hidden**: `create_session`, `reset`, `score`, `finish`, `abort`, raw `SimClient`, and mid-episode `rewards` / `reward_breakdown` (stripped automatically by `SimWsServer` in `mode="eval"`).
+- **Batch concurrency**: set `eval_batch: true` in `deploy.yml` (default `false`, `num_envs=1`) to receive multi-env batches in `eval_one_episode` (a separate `eval_one_episode_batch` is also supported if defined).
+
+### 3. Unified Evaluation (`EvalRunner`) & Legacy Compatibility
+
+`EvalRunner` drives any backend serving `SimWsServer`. It loads `policy/<POLICY>/agent.py` automatically, and for existing `model.py` + `deploy.py` adapters it automatically wraps `Model` with `LocalModelClient` in-process (zero code changes to legacy adapters, no `PolicyServer` hop):
+
+```bash
+python -m client_server.ws.sim_service.eval_runner \
+  --url ws://127.0.0.1:19100 \
+  --policy <POLICY_OR_PATH_TO_AGENT_PY> \
+  --task align_blocks \
+  --env-cfg-type arx_x5 \
+  --num-envs 4 \
+  --seeds 0,1,2,3 \
+  --output-json eval_summary.json
+```
+
+### 4. Implementing a Simulator Backend (`SimEnvHandler`)
+
+Any simulator or robot backend can join `sim_service` by implementing the 12 methods in `client_server.ws.sim_service.SimEnvHandler` (plus optional lock-free `observe(...)` for `ObservableSimEnvHandler`) and starting `SimWsServer(handler, SimServerConfig(...)).serve_forever_main_thread()`. `SimServerConfig` also supports optional `auth_token`, `allowed_methods`, and `strip_rewards_in_eval=True` for restricted evaluation endpoints.
 
 
 

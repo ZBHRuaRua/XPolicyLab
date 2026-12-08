@@ -25,6 +25,8 @@ class ErrorCode(str, Enum):
     SIMULATOR_CRASHED = "SimulatorCrashed"
     ENV_TIMEOUT = "EnvTimeout"
     CAPACITY_EXCEEDED = "CapacityExceeded"
+    UNAUTHORIZED = "Unauthorized"
+    UNSUPPORTED_OPERATION = "UnsupportedOperation"
 
 
 class WsError(Exception):

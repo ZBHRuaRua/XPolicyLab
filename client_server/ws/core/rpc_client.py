@@ -252,7 +252,7 @@ class WsRpcClient:
                 await self._reset_connection_state()
                 if (
                     isinstance(exc, WsError)
-                    and exc.code == ErrorCode.INVALID_FRAME
+                    and exc.code in {ErrorCode.INVALID_FRAME, ErrorCode.UNAUTHORIZED}
                     and not exc.details.get("retryable")
                 ):
                     raise

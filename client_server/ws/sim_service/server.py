@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
 import logging
 import signal
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,7 +19,7 @@ from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
 from client_server.ws.core.exceptions import ErrorCode, WsError
-from client_server.ws.core.frame import RpcFrame
+from client_server.ws.core.frame import RpcFrame, message_type_str
 from client_server.ws.core.keepalive import normalize_ws_ping
 from client_server.ws.core.rpc_server import (
     WsRpcServer,
@@ -27,11 +29,50 @@ from client_server.ws.core.rpc_server import (
 from client_server.ws.sim_service.dispatcher import MainThreadDispatcher
 from client_server.ws.sim_service.messages import (
     SIM_PROTOCOL_VERSION,
+    VALID_SESSION_MODES,
     SimMessageType,
 )
 from client_server.ws.sim_service.protocol import SimEnvHandler
 
 logger = logging.getLogger(__name__)
+
+_ALWAYS_ALLOWED_METHODS = frozenset(
+    {
+        SimMessageType.HELLO.value,
+        SimMessageType.HEARTBEAT.value,
+        SimMessageType.HEALTH.value,
+        SimMessageType.CLOSE.value,
+    }
+)
+_PRE_AUTH_METHODS = frozenset(
+    {
+        SimMessageType.HELLO.value,
+        SimMessageType.HEARTBEAT.value,
+        SimMessageType.CLOSE.value,
+    }
+)
+
+
+def _sanitize_eval_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a step/observe payload with reward signals removed."""
+    cleaned = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("rewards", "chunk_rewards", "reward_breakdown")
+    }
+    infos = cleaned.get("infos")
+    if isinstance(infos, list):
+        cleaned["infos"] = [
+            {
+                ik: iv
+                for ik, iv in info.items()
+                if ik not in ("final_reward_breakdown", "reward_breakdown")
+            }
+            if isinstance(info, dict)
+            else info
+            for info in infos
+        ]
+    return cleaned
 
 
 @dataclass
@@ -47,6 +88,14 @@ class SimServerConfig:
     max_inflight_responses: int = 64
     shutdown_drain_timeout_s: float = 30.0
     server_name: str = "xpolicylab_sim_server"
+    # Unified train/eval controls:
+    # - In ``eval`` sessions, strip reward signals from step/step_chunk/observe
+    #   responses so candidates cannot probe rewards mid-episode.
+    # - Optional bearer auth_token checked on HELLO (and per-frame when no socket).
+    # - Optional method allowlist for restricted Exam Gateway deployments.
+    strip_rewards_in_eval: bool = True
+    auth_token: str | None = None
+    allowed_methods: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         self.ws_ping_interval_s = normalize_ws_ping(
@@ -55,6 +104,10 @@ class SimServerConfig:
         self.ws_ping_timeout_s = normalize_ws_ping(
             self.ws_ping_timeout_s, field_name="ws_ping_timeout_s"
         )
+        if self.allowed_methods is not None:
+            self.allowed_methods = tuple(
+                message_type_str(m) for m in self.allowed_methods
+            )
 
 
 @dataclass
@@ -72,8 +125,11 @@ class SimWsServer:
     handler: SimEnvHandler
     config: SimServerConfig = field(default_factory=SimServerConfig)
     dispatcher: MainThreadDispatcher | None = None
+    auth_hook: Callable[[RpcFrame, ServerConnection | None], None] | None = None
     _rpc: WsRpcServer = field(init=False, repr=False)
     _sim_lock: asyncio.Lock | None = field(default=None, init=False, repr=False)
+    _session_modes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _authed_connections: set[int] = field(default_factory=set, init=False, repr=False)
     _started_at: float = field(default_factory=time.monotonic, init=False)
     _bg_loop: asyncio.AbstractEventLoop | None = field(
         default=None, init=False, repr=False
@@ -95,8 +151,57 @@ class SimWsServer:
                 shutdown_drain_timeout_s=self.config.shutdown_drain_timeout_s,
             ),
             http_handler=self._handle_http_request,
+            on_frame_validate=self._validate_incoming_frame,
+            on_disconnect=self._on_disconnect,
             log=logger,
         )
+
+    def _check_static_token(self, token: Any) -> bool:
+        expected = self.config.auth_token
+        if expected is None:
+            return True
+        return isinstance(token, str) and hmac.compare_digest(token, expected)
+
+    def _validate_incoming_frame(
+        self, frame: RpcFrame, websocket: ServerConnection | None
+    ) -> None:
+        mtype = frame.message_type
+        if self.config.auth_token is not None:
+            if mtype == SimMessageType.HELLO.value:
+                if not self._check_static_token(frame.payload.get("auth_token")):
+                    raise WsError(
+                        ErrorCode.UNAUTHORIZED, "invalid or missing auth_token"
+                    )
+                if websocket is not None:
+                    self._authed_connections.add(id(websocket))
+            elif mtype not in _PRE_AUTH_METHODS:
+                conn_authed = (
+                    websocket is not None and id(websocket) in self._authed_connections
+                )
+                if not conn_authed and not self._check_static_token(
+                    frame.payload.get("auth_token")
+                ):
+                    raise WsError(
+                        ErrorCode.UNAUTHORIZED,
+                        "connection not authenticated; send HELLO with valid auth_token",
+                    )
+
+        if self.auth_hook is not None:
+            self.auth_hook(frame, websocket)
+
+        if self.config.allowed_methods is not None:
+            permitted = _ALWAYS_ALLOWED_METHODS | set(self.config.allowed_methods)
+            if mtype not in permitted:
+                raise WsError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"method {mtype!r} is not permitted on this endpoint",
+                )
+
+    def _on_disconnect(self, websocket: ServerConnection) -> None:
+        self._authed_connections.discard(id(websocket))
+
+    def _is_eval_session(self, session_id: str) -> bool:
+        return self._session_modes.get(session_id) == "eval"
 
     @property
     def instance_id(self) -> str:
@@ -229,6 +334,10 @@ class SimWsServer:
         if mtype == SimMessageType.CAPABILITIES.value:
             caps = dict(self.handler.get_capabilities() or {})
             caps.setdefault("protocol_version", SIM_PROTOCOL_VERSION)
+            caps.setdefault(
+                "supports_observe", callable(getattr(self.handler, "observe", None))
+            )
+            caps.setdefault("supported_session_modes", list(VALID_SESSION_MODES))
             caps["server_instance_id"] = self.instance_id
             return self._rpc.reply(
                 frame, SimMessageType.CAPABILITIES_RESULT.value, caps
@@ -255,19 +364,33 @@ class SimWsServer:
             )
 
         if mtype == SimMessageType.CREATE_SESSION.value:
+            params = dict(frame.payload)
+            mode = str(params.get("mode", "train"))
+            if mode not in VALID_SESSION_MODES:
+                raise WsError(
+                    ErrorCode.INVALID_FRAME,
+                    f"unsupported session mode {mode!r}; expected one of {VALID_SESSION_MODES}",
+                )
+            params["mode"] = mode
             start = time.perf_counter()
-            res = dict(await self._call_sim(self.handler.create_session, dict(frame.payload)))
+            res = dict(await self._call_sim(self.handler.create_session, params))
+            res.setdefault("mode", mode)
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
             reply = self._rpc.reply(
                 frame, SimMessageType.CREATE_SESSION_RESULT.value, res
             )
             if "session_id" in res:
-                reply.session_id = str(res["session_id"])
+                sid = str(res["session_id"])
+                reply.session_id = sid
+                if len(self._session_modes) >= 64:
+                    self._session_modes.clear()
+                self._session_modes[sid] = str(res["mode"])
             return reply
 
         if mtype == SimMessageType.CLOSE_SESSION.value:
             sid = self._require_session_id(frame)
             res = dict(await self._call_sim(self.handler.close_session, sid))
+            self._session_modes.pop(sid, None)
             res.setdefault("ok", True)
             res.setdefault("session_id", sid)
             return self._rpc.reply(
@@ -301,6 +424,8 @@ class SimWsServer:
                     batch_id=batch_id,
                 )
             )
+            if self.config.strip_rewards_in_eval and self._is_eval_session(sid):
+                res = _sanitize_eval_payload(res)
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
             reply = self._rpc.reply(frame, SimMessageType.STEP_RESULT.value, res)
             reply.session_id = sid
@@ -329,10 +454,54 @@ class SimWsServer:
                     return_intermediate_obs=return_intermediate_obs,
                 )
             )
+            if self.config.strip_rewards_in_eval and self._is_eval_session(sid):
+                res = _sanitize_eval_payload(res)
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
             reply = self._rpc.reply(
                 frame, SimMessageType.STEP_CHUNK_RESULT.value, res
             )
+            reply.session_id = sid
+            if "batch_id" in res and res["batch_id"] is not None:
+                reply.batch_id = str(res["batch_id"])
+            return reply
+
+        if mtype == SimMessageType.OBSERVE.value:
+            observe_fn = getattr(self.handler, "observe", None)
+            if not callable(observe_fn):
+                raise WsError(
+                    ErrorCode.UNSUPPORTED_OPERATION,
+                    "this simulation server does not implement observe()",
+                )
+            sid = self._require_session_id(frame)
+            batch_id = self._optional_batch_id(frame)
+            raw_env_ids = frame.payload.get("env_ids")
+            env_ids: list[int] | None = None
+            if raw_env_ids is not None:
+                if not isinstance(raw_env_ids, (list, tuple)) or any(
+                    isinstance(i, bool) or not isinstance(i, int) for i in raw_env_ids
+                ):
+                    raise WsError(
+                        ErrorCode.INVALID_FRAME,
+                        f"observe env_ids must be a list of ints, got {raw_env_ids!r}",
+                    )
+                env_ids = [int(i) for i in raw_env_ids]
+            start = time.perf_counter()
+            if inspect.iscoroutinefunction(observe_fn):
+                raw_res = await observe_fn(sid, batch_id=batch_id, env_ids=env_ids)
+            elif getattr(self.handler, "observe_in_thread", True):
+                raw_res = await asyncio.to_thread(
+                    observe_fn, sid, batch_id=batch_id, env_ids=env_ids
+                )
+            else:
+                raw_res = observe_fn(sid, batch_id=batch_id, env_ids=env_ids)
+                if inspect.isawaitable(raw_res):
+                    raw_res = await raw_res
+            res = dict(raw_res)
+            if self.config.strip_rewards_in_eval and self._is_eval_session(sid):
+                res = _sanitize_eval_payload(res)
+            res.setdefault("session_id", sid)
+            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
+            reply = self._rpc.reply(frame, SimMessageType.OBSERVE_RESULT.value, res)
             reply.session_id = sid
             if "batch_id" in res and res["batch_id"] is not None:
                 reply.batch_id = str(res["batch_id"])

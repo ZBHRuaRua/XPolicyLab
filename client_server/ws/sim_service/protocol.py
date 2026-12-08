@@ -20,6 +20,10 @@ class SimEnvHandler(Protocol):
       thread (Python main thread when using ``SimWsServer.serve_forever_main_thread``).
     - ``describe_task`` should be read-only metadata lookup; set attribute
       ``describe_task_on_main_thread = True`` if it must touch simulator state.
+    - Handlers may optionally implement ``observe(session_id, *, batch_id=None,
+      env_ids=None)`` to expose lock-free latest-frame snapshots while
+      ``step``/``step_chunk`` runs on the main thread (invoked off the main
+      thread, without acquiring ``_sim_lock``).
     """
 
     def get_health(self) -> dict[str, Any]: ...
@@ -79,3 +83,16 @@ class SimEnvHandler(Protocol):
     ) -> dict[str, Any]: ...
 
     def shutdown(self) -> None: ...
+
+
+@runtime_checkable
+class ObservableSimEnvHandler(SimEnvHandler, Protocol):
+    """Optional extension for handlers supporting lock-free live ``observe()``."""
+
+    def observe(
+        self,
+        session_id: str,
+        *,
+        batch_id: str | None = None,
+        env_ids: list[int] | None = None,
+    ) -> dict[str, Any]: ...

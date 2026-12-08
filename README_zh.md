@@ -38,6 +38,7 @@ XPolicyLab 是策略代码与评测环境之间的共享层。每个模型的依
 - [快速开始](#-快速开始)
 - [通用工作流](#-通用工作流)
 - [部署流程](#-部署流程)
+- [训测统一模式（`sim_service`）](#-训测统一模式sim_service)
 - [标准数据格式](#-标准数据格式)
   - [图像解码只能走 `decode_image_bit`](#图像解码只能走-decode_image_bit)
   - [官方 LeRobot 转换](#官方-lerobot-转换)
@@ -332,6 +333,88 @@ bash setup_eval_env_client.sh \
 - 未设置或 `sim`：真实仿真 backed 评测（集成已安装时）。
 - `debug`：离线接线检查 —— 无 Isaac、无真机，只验 shape 与 IO。
 - `real`：真机 client 路径（硬件集成存在时）。
+
+
+
+## 🔁 训测统一模式（`sim_service`）
+
+在保留原有 `policy_service` 链路不动（继续兼容 RoboTwin、真机与既有 78 个策略评测）的前提下，XPolicyLab 新增了 **ENV-as-Server** 方向的 WebSocket 协议 `client_server.ws.sim_service`，与 `policy_service` 共享同一套 `client_server.ws.core` 传输核心（`msgpack-numpy` 编解码、心跳保活、幂等重放与服务端重启检测）。
+
+在该模式下，**仿真器统一作为 WebSocket + 同端口 HTTP 探针（`/healthz`、`/readyz`）服务端（`SimWsServer`）运行**；**RL 训练器**与**新一代评测程序**全部在各自独立 Python 环境中作为轻量客户端（`SimClient` / `AsyncSimClient`）接入，零仿真依赖。
+
+### 1. RL 训练接入（`SimClient` / `AsyncSimClient`）
+
+```python
+from client_server.ws.sim_service import SimClient
+
+with SimClient("ws://127.0.0.1:19100") as client:
+    caps = client.capabilities()
+    sess = client.create_session(
+        tasks={"align_blocks": 2, "cover_blocks": 2},
+        env_cfg_type="arx_x5",
+        mode="train",                 # "train" 返回 reward；"eval" 自动在服务端剥离 step/observe 中的 reward
+        reward_mode="progress_delta", # "progress_delta" | "progress" | "sparse"
+        image_encoding="raw",         # "raw"（同机无损最快）| "jpeg"（跨机省带宽，客户端自动解码回 RGB）
+        auto_reset=False,
+    )
+    rst = client.reset(seeds=[100, 101, 102, 103])
+    obs = rst["observations"]
+
+    res = client.step(actions)
+    # 动作块批量步进（减少 VLA / Diffusion 策略的网络往返）
+    chunk_res = client.step_chunk(action_chunks, return_intermediate_obs=False)
+    # 无锁实时观测快照（支持多 system 在 step_chunk 执行期间并发读取最新状态）
+    live = client.observe()
+
+    fin = client.finish()
+    client.close_session()
+```
+
+### 2. 新策略与复杂 Agent 接入规范（`agent.py` 极简两函数契约）
+
+新策略和复杂多系统 AgentLoop 不再强制拆写 `model.py` 或启动 `PolicyServer`，只需在 `policy/<POLICY>/agent.py` 中实现两个核心函数（外加可选清理函数 `close_policy(ctx)`）：
+
+```python
+# policy/<POLICY>/agent.py
+def init_policy(cfg: dict):
+    # 开考前仅调用 1 次：加载模型权重、初始化 System 1/2、或连接外部 vLLM / API
+    return ctx
+
+def eval_one_episode(TASK_ENV, ctx):
+    # 单局内 100% 自由编写推理/多系统循环，仅通过 TASK_ENV 与环境交互
+    while not TASK_ENV.is_episode_end():
+        obs = TASK_ENV.get_obs()               # 读本地缓存，零额外网络请求
+        actions = run_policy(ctx, obs)
+        TASK_ENV.take_action_chunk(actions)    # 也可用 take_action / take_action_batch
+        # 多系统架构下，其他观测线程/协程可在执行期间并发调用 TASK_ENV.observe()
+
+def close_policy(ctx):  # 可选：退出前释放显存、子进程或连接
+    ...
+```
+
+外层考场循环传给策略的是单局受限壳 `RemoteTaskEnv`：
+- **暴露接口**：本地缓存查询（`get_obs`、`get_obs_batch`、`is_episode_end`、`get_running_env_idx_list`）、无锁实时观测（`observe`、`observe_batch`）、执行动作（`take_action`、`take_action_batch`、`take_action_chunk`、`take_action_chunk_batch`）以及只读元数据（`num_envs`、`task_name`、`action_type`、`robot_action_dim_info`、`deploy_cfg`）。
+- **隐藏与屏蔽**：不暴露 `create_session`、`reset`、`score`、`finish`、`abort` 及底层 `SimClient`；`mode="eval"` 下服务端壳层自动剥离单步/块步进和 `observe` 中的 `rewards` 与 `reward_breakdown`，仅在 `finish()` 时向考官返回成绩。
+- **批量并行**：在 `deploy.yml` 中配置 `eval_batch: true`（默认 `false`，即 `num_envs=1`）即可在 `eval_one_episode` 内跑多环境并行（若显式定义了 `eval_one_episode_batch` 同样兼容）。
+
+### 3. 统一评测运行器（`EvalRunner`）与老策略零改兼容
+
+`EvalRunner` 可对接任意实现了 `SimWsServer` 的环境后端：自动识别 `policy/<POLICY>/agent.py`，若为存量 `model.py` + `deploy.py` 策略则自动在策略进程内套上 `LocalModelClient` 兼容运行（无需修改老策略代码，省去多余的 `PolicyServer` 转发）：
+
+```bash
+python -m client_server.ws.sim_service.eval_runner \
+  --url ws://127.0.0.1:19100 \
+  --policy <策略名或 agent.py 路径> \
+  --task align_blocks \
+  --env-cfg-type arx_x5 \
+  --num-envs 4 \
+  --seeds 0,1,2,3 \
+  --output-json eval_summary.json
+```
+
+### 4. 环境侧接入（实现 `SimEnvHandler`）
+
+任意仿真器或机器人后端只需实现 `client_server.ws.sim_service.SimEnvHandler` 的 12 个方法（以及可选的无锁 `observe(...)`，对应 `ObservableSimEnvHandler`），用 `SimWsServer(handler, SimServerConfig(...)).serve_forever_main_thread()` 启动服务即可接入。`SimServerConfig` 同时预留了 `auth_token`、`allowed_methods` 与 `strip_rewards_in_eval=True`，供后续受限考场网关模式按需开启。
 
 
 

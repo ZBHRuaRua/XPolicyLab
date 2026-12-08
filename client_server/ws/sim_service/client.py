@@ -15,6 +15,7 @@ from client_server.ws.core.rpc_client import (
 from client_server.ws.core.sync_client import SyncWsLoopRunner
 from client_server.ws.sim_service.messages import (
     SIM_REQUEST_RESPONSE_PAIRS,
+    VALID_SESSION_MODES,
     SimMessageType,
 )
 from XPolicyLab.utils.process_data import decode_obs_images
@@ -85,6 +86,7 @@ class SimClientConfig:
     ws_ping_timeout_s: float | None = 20.0
     proxy: str | Literal[True] | None = None
     auto_decode_images: bool = True
+    auth_token: str | None = None
 
     def to_rpc_config(self) -> WsRpcClientConfig:
         return WsRpcClientConfig(
@@ -122,6 +124,7 @@ class AsyncSimClient:
             status_fn=status_fn,
         )
         self.session_id: str | None = None
+        self.session_mode: str | None = None
         self.batch_id: str | None = None
         self._step_counter: int = 0
 
@@ -134,7 +137,14 @@ class AsyncSimClient:
         return self._rpc.is_connected
 
     async def connect(self, *, handshake: bool = True) -> dict[str, Any]:
-        ack = await self._rpc.connect(handshake=handshake)
+        hello_payload = (
+            {"auth_token": self.config.auth_token}
+            if self.config.auth_token is not None
+            else None
+        )
+        ack = await self._rpc.connect(
+            handshake=handshake, hello_payload=hello_payload
+        )
         return dict(ack.payload) if ack is not None else {}
 
     async def close(self) -> None:
@@ -164,6 +174,7 @@ class AsyncSimClient:
         task_name: str | None = None,
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
+        mode: Literal["train", "eval"] = "train",
         action_type: str = "joint",
         reward_mode: str = "progress_delta",
         image_encoding: str = "raw",
@@ -175,7 +186,12 @@ class AsyncSimClient:
         extra: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        if mode not in VALID_SESSION_MODES:
+            raise ValueError(
+                f"unsupported session mode {mode!r}; expected one of {VALID_SESSION_MODES}"
+            )
         payload: dict[str, Any] = {
+            "mode": mode,
             "action_type": action_type,
             "reward_mode": reward_mode,
             "image_encoding": image_encoding,
@@ -204,6 +220,7 @@ class AsyncSimClient:
         )
         result = dict(resp.payload)
         self.session_id = str(result["session_id"])
+        self.session_mode = str(result.get("mode", mode))
         self.batch_id = None
         self._step_counter = 0
         return result
@@ -225,6 +242,7 @@ class AsyncSimClient:
         )
         if sid == self.session_id:
             self.session_id = None
+            self.session_mode = None
             self.batch_id = None
             self._step_counter = 0
         return dict(resp.payload)
@@ -342,6 +360,40 @@ class AsyncSimClient:
             await asyncio.to_thread(_decode_step_or_reset_payload, result)
         return result
 
+    async def observe(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Read-only, lock-free snapshot of the latest observations.
+
+        Safe to call concurrently with ``step()`` / ``step_chunk()`` (e.g. from
+        a secondary System 2 observer coroutine or thread); never mutates client
+        step/batch counters.
+        """
+        sid = self._resolve_session_id(session_id)
+        bid = batch_id if batch_id is not None else self.batch_id
+        payload: dict[str, Any] = {"session_id": sid}
+        if bid is not None:
+            payload["batch_id"] = bid
+        if env_ids is not None:
+            payload["env_ids"] = [int(i) for i in env_ids]
+        resp = await self._rpc.request(
+            SimMessageType.OBSERVE.value,
+            payload,
+            session_id=sid,
+            batch_id=bid,
+            step=self._step_counter,
+            timeout_s=timeout_s,
+        )
+        result = dict(resp.payload)
+        if self.config.auto_decode_images:
+            await asyncio.to_thread(_decode_step_or_reset_payload, result)
+        return result
+
     async def score(
         self,
         *,
@@ -431,6 +483,7 @@ class SimClient:
         ws_ping_timeout_s: float | None = 20.0,
         proxy: str | Literal[True] | None = None,
         auto_decode_images: bool = True,
+        auth_token: str | None = None,
         auto_connect: bool = True,
         status_fn: Any = default_status_printer,
     ) -> None:
@@ -447,6 +500,7 @@ class SimClient:
             ws_ping_timeout_s=ws_ping_timeout_s,
             proxy=proxy,
             auto_decode_images=auto_decode_images,
+            auth_token=auth_token,
         )
         self._client = AsyncSimClient(self.config, status_fn=status_fn)
         self._runner = SyncWsLoopRunner(thread_name="ws-sim-client")
@@ -463,6 +517,10 @@ class SimClient:
     @property
     def session_id(self) -> str | None:
         return self._client.session_id
+
+    @property
+    def session_mode(self) -> str | None:
+        return self._client.session_mode
 
     @property
     def batch_id(self) -> str | None:
@@ -527,6 +585,23 @@ class SimClient:
             self._client.step_chunk(
                 action_chunks,
                 return_intermediate_obs=return_intermediate_obs,
+                session_id=session_id,
+                batch_id=batch_id,
+                timeout_s=timeout_s,
+            )
+        )
+
+    def observe(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return self._run(
+            self._client.observe(
+                env_ids=env_ids,
                 session_id=session_id,
                 batch_id=batch_id,
                 timeout_s=timeout_s,

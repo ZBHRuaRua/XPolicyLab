@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -25,13 +28,22 @@ from client_server.ws.core.exceptions import (
 from client_server.ws.core.frame import RpcFrame
 from client_server.ws.sim_service import (
     AsyncSimClient,
+    EvalRunConfig,
+    EvalRunner,
+    LocalModelClient,
     MainThreadDispatcher,
+    ObservableSimEnvHandler,
+    RemoteTaskEnv,
     SimClient,
     SimClientConfig,
+    SimEnvHandler,
     SimMessageType,
     SimServerConfig,
     SimWsServer,
+    load_policy,
+    policy_from_functions,
 )
+from XPolicyLab.utils.action_chunks import validate_action_batch, validate_action_chunk
 from XPolicyLab.utils.process_data import encode_image_bit
 
 
@@ -833,6 +845,670 @@ class SimServiceAsyncProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
             await server.stop()
+
+
+class ObservableFakeSimHandler(FakeSimHandler):
+    """FakeSimHandler extended with lock-free live ``observe()`` and eval layouts."""
+
+    def __init__(self, *, eval_layout_ids: list[int] | None = None) -> None:
+        super().__init__()
+        self._obs_lock = threading.Lock()
+        self._latest_snapshot: dict[str, Any] | None = None
+        self.observe_calls = 0
+        self.eval_layout_ids = eval_layout_ids
+        self.last_reset_layout_ids: list[Any] = []
+        self.recorded_actions: list[Any] = []
+
+    def describe_task(
+        self, task_name: str, env_cfg_type: str | None = None
+    ) -> dict[str, Any]:
+        spec = super().describe_task(task_name, env_cfg_type)
+        spec["action_space"] = {
+            "arm_count": 1,
+            "arm_dim": [3],
+            "ee_dim": [1],
+            "flat_joint_dim": 4,
+            "joint_keys": ["arm_joint_state", "ee_joint_state"],
+        }
+        if self.eval_layout_ids is not None:
+            spec["eval_layout_ids"] = list(self.eval_layout_ids)
+        return spec
+
+    def _publish_snapshot(self, obs_list: list[dict[str, Any]]) -> None:
+        assert self.session is not None
+        with self._obs_lock:
+            self._latest_snapshot = {
+                "session_id": self.session["session_id"],
+                "batch_id": self.batch_id,
+                "step_counts": list(self.step_counts),
+                "dones": list(self.dones),
+                "observations": list(obs_list),
+                "rewards": [0.5] * len(obs_list),
+                "reward_breakdown": [{"progress": 0.5}] * len(obs_list),
+            }
+
+    def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        res = super().reset(session_id, params)
+        if params.get("layout_ids") is not None:
+            self.last_reset_layout_ids.append(list(params["layout_ids"]))
+            res["layout_ids"] = list(params["layout_ids"])
+        if not res.get("is_partial"):
+            self._publish_snapshot(res["observations"])
+        return res
+
+    def _coerce_single_action(self, act: Any) -> np.ndarray:
+        if act is None:
+            return np.zeros(4, dtype=np.float32)
+        if isinstance(act, dict):
+            parts = [
+                np.asarray(act[k], dtype=np.float32).reshape(-1)
+                for k in ("arm_joint_state", "ee_joint_state")
+                if k in act
+            ]
+            return np.concatenate(parts) if parts else np.zeros(4, dtype=np.float32)
+        return np.asarray(act, dtype=np.float32)
+
+    def step(
+        self, session_id: str, actions: Any, *, batch_id: str | None = None
+    ) -> dict[str, Any]:
+        self.recorded_actions.append(actions)
+        if isinstance(actions, list):
+            actions = np.stack([self._coerce_single_action(a) for a in actions], axis=0)
+        res = super().step(session_id, actions, batch_id=batch_id)
+        self._publish_snapshot(res["observations"])
+        return res
+
+    def step_chunk(
+        self,
+        session_id: str,
+        action_chunks: Any,
+        *,
+        batch_id: str | None = None,
+        return_intermediate_obs: bool = False,
+    ) -> dict[str, Any]:
+        self._record_thread("step_chunk")
+        sess = self._require_session(session_id)
+        self._require_batch(batch_id)
+        n = sess["num_envs"]
+        if isinstance(action_chunks, list):
+            arr = np.stack(
+                [
+                    np.stack([self._coerce_single_action(a) for a in env_c], axis=0)
+                    for env_c in action_chunks
+                ],
+                axis=0,
+            )
+        else:
+            arr = np.asarray(action_chunks, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[0] != n or arr.shape[1] < 1:
+            raise WsError(
+                ErrorCode.INVALID_ACTION, f"invalid chunk shape: {arr.shape}"
+            )
+        chunk_len = arr.shape[1]
+        executed = [0] * n
+        chunk_rewards: list[list[float]] = [[] for _ in range(n)]
+        inter_obs: list[list[dict[str, Any]]] | None = (
+            [] if return_intermediate_obs else None
+        )
+        last: dict[str, Any] | None = None
+        for k in range(chunk_len):
+            active_before = [not d for d in self.dones]
+            last = self._step_one_inner(arr[:, k, :])
+            self._publish_snapshot(last["observations"])
+            for i in range(n):
+                if active_before[i]:
+                    executed[i] += 1
+                    chunk_rewards[i].append(last["rewards"][i])
+            if inter_obs is not None:
+                inter_obs.append(last["observations"])
+            # Pause after step 0 when requested so tests can prove lock-free
+            # observe() reads the freshly stepped mid-chunk frame live.
+            if k == 0 and self.block_step_release is not None:
+                self.block_step_entered.set()
+                self.block_step_release.wait(timeout=5.0)
+            if all(last["dones"]):
+                break
+        assert last is not None
+        if sess["reward_mode"] == "progress":
+            agg_rewards = [b["progress"] for b in last["reward_breakdown"]]
+        else:
+            agg_rewards = [float(sum(rs)) for rs in chunk_rewards]
+        last["rewards"] = agg_rewards
+        last["executed_steps"] = executed
+        last["chunk_rewards"] = chunk_rewards
+        if inter_obs is not None:
+            last["intermediate_observations"] = inter_obs
+        return last
+
+    def observe(
+        self,
+        session_id: str,
+        *,
+        batch_id: str | None = None,
+        env_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        self.observe_calls += 1
+        with self._obs_lock:
+            snap = self._latest_snapshot
+        if snap is None or snap["session_id"] != session_id:
+            raise WsError(ErrorCode.STALE_EPISODE, "no active observations yet")
+        if batch_id is not None and snap["batch_id"] != batch_id:
+            raise WsError(ErrorCode.STALE_EPISODE, "batch_id mismatch")
+        obs_all = snap["observations"]
+        if env_ids is not None:
+            obs_sel = [obs_all[i] for i in env_ids]
+            return {
+                **snap,
+                "env_ids": list(env_ids),
+                "observations": obs_sel,
+            }
+        return {**snap, "env_ids": list(range(len(obs_all)))}
+
+
+class TestUnifiedTrainEvalAndObserve(unittest.IsolatedAsyncioTestCase):
+    async def test_eval_mode_strips_rewards_while_finish_keeps_scores(self) -> None:
+        handler = ObservableFakeSimHandler()
+        self.assertIsInstance(handler, SimEnvHandler)
+        self.assertIsInstance(handler, ObservableSimEnvHandler)
+        server = SimWsServer(handler, SimServerConfig(host="127.0.0.1", port=0))
+        await server.start()
+        client = AsyncSimClient(
+            SimClientConfig(url=server.url, request_timeout_s=5.0),
+            status_fn=lambda *_args: None,
+        )
+        await client.connect()
+        try:
+            caps = await client.capabilities()
+            self.assertTrue(caps["supports_observe"])
+            self.assertEqual(caps["supported_session_modes"], ["train", "eval"])
+
+            # Train mode keeps rewards
+            sess_tr = await client.create_session(
+                task_name="align_blocks", num_envs=2, mode="train"
+            )
+            self.assertEqual(sess_tr["mode"], "train")
+            self.assertEqual(client.session_mode, "train")
+            await client.reset(seeds=[1, 2])
+            step_tr = await client.step(np.full((2, 4), 0.5, dtype=np.float32))
+            self.assertIn("rewards", step_tr)
+            self.assertIn("reward_breakdown", step_tr)
+            await client.close_session()
+
+            # Eval mode strips rewards from step, step_chunk, and observe
+            sess_ev = await client.create_session(
+                task_name="align_blocks",
+                num_envs=2,
+                mode="eval",
+                image_encoding="jpeg",
+            )
+            self.assertEqual(sess_ev["mode"], "eval")
+            self.assertEqual(client.session_mode, "eval")
+            await client.reset(seeds=[10, 11])
+
+            step_ev = await client.step(np.full((2, 4), 0.5, dtype=np.float32))
+            self.assertNotIn("rewards", step_ev)
+            self.assertNotIn("reward_breakdown", step_ev)
+            self.assertIn("observations", step_ev)
+            self.assertIn("dones", step_ev)
+
+            chunk_ev = await client.step_chunk(
+                np.full((2, 2, 4), 0.5, dtype=np.float32)
+            )
+            self.assertNotIn("rewards", chunk_ev)
+            self.assertNotIn("chunk_rewards", chunk_ev)
+            self.assertNotIn("reward_breakdown", chunk_ev)
+
+            obs_ev = await client.observe(env_ids=[0])
+            self.assertNotIn("rewards", obs_ev)
+            self.assertNotIn("reward_breakdown", obs_ev)
+            self.assertEqual(obs_ev["env_ids"], [0])
+            img = obs_ev["observations"][0]["vision"]["head_cam"]["color"]
+            self.assertIsInstance(img, np.ndarray)
+            self.assertGreater(int(img[0, 0, 0]), 200)
+
+            # Examiner still receives full scores on finish()
+            fin = await client.finish()
+            self.assertEqual(len(fin["scores"]), 2)
+            self.assertEqual(len(fin["goal_success"]), 2)
+        finally:
+            await client.close()
+            await server.stop()
+
+    async def test_auth_token_and_allowed_methods(self) -> None:
+        handler = ObservableFakeSimHandler()
+        server = SimWsServer(
+            handler,
+            SimServerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_token="secret-exam-token",
+                allowed_methods=(
+                    SimMessageType.CAPABILITIES.value,
+                    SimMessageType.OBSERVE.value,
+                ),
+            ),
+        )
+        await server.start()
+        try:
+            # Bad token fails fast without waiting out connect retries
+            bad_client = AsyncSimClient(
+                SimClientConfig(
+                    url=server.url,
+                    auth_token="wrong-token",
+                    max_connect_attempts=5,
+                    connect_retry_delay_s=5.0,
+                ),
+                status_fn=lambda *_args: None,
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(WsError) as ctx:
+                await bad_client.connect()
+            self.assertEqual(ctx.exception.code, ErrorCode.UNAUTHORIZED)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            await bad_client.close()
+
+            # Good token succeeds on allowed methods, rejected on disallowed ones
+            good_client = AsyncSimClient(
+                SimClientConfig(url=server.url, auth_token="secret-exam-token"),
+                status_fn=lambda *_args: None,
+            )
+            await good_client.connect()
+            try:
+                caps = await good_client.capabilities()
+                self.assertEqual(caps["service"], "fake_sim")
+                with self.assertRaises(WsError) as ctx2:
+                    await good_client.create_session(task_name="align_blocks", num_envs=1)
+                self.assertEqual(ctx2.exception.code, ErrorCode.UNAUTHORIZED)
+            finally:
+                await good_client.close()
+        finally:
+            await server.stop()
+
+    async def test_observe_unsupported_on_legacy_handler(self) -> None:
+        handler = FakeSimHandler()  # does NOT implement observe()
+        server = SimWsServer(handler, SimServerConfig(host="127.0.0.1", port=0))
+        await server.start()
+        client = AsyncSimClient(
+            SimClientConfig(url=server.url, request_timeout_s=5.0),
+            status_fn=lambda *_args: None,
+        )
+        await client.connect()
+        try:
+            caps = await client.capabilities()
+            self.assertFalse(caps["supports_observe"])
+            await client.create_session(task_name="align_blocks", num_envs=1)
+            await client.reset(seeds=[1])
+            with self.assertRaises(WsError) as ctx:
+                await client.observe()
+            self.assertEqual(ctx.exception.code, ErrorCode.UNSUPPORTED_OPERATION)
+        finally:
+            await client.close()
+            await server.stop()
+
+
+class TestLockFreeObserveAndEvalRunner(unittest.TestCase):
+    def _start_main_thread_server(
+        self, handler: FakeSimHandler
+    ) -> tuple[SimWsServer, threading.Thread]:
+        dispatcher = MainThreadDispatcher()
+        server = SimWsServer(
+            handler,
+            SimServerConfig(host="127.0.0.1", port=0),
+            dispatcher=dispatcher,
+        )
+        ready = threading.Event()
+
+        def _owner_thread() -> None:
+            handler.owner_thread_id = threading.get_ident()
+            server.serve_forever_main_thread(
+                install_signal_handlers=False,
+                on_ready=lambda _srv: ready.set(),
+            )
+
+        t = threading.Thread(target=_owner_thread, daemon=True)
+        t.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        return server, t
+
+    def test_concurrent_observe_does_not_block_during_step_chunk(self) -> None:
+        handler = ObservableFakeSimHandler()
+        handler.block_step_release = threading.Event()
+        server, owner_thread = self._start_main_thread_server(handler)
+        try:
+            with SimClient(
+                server.url, request_timeout_s=10.0, status_fn=lambda *_a: None
+            ) as client:
+                client.create_session(
+                    task_name="align_blocks", num_envs=2, mode="eval", image_encoding="jpeg"
+                )
+                client.reset(seeds=[7, 8])
+
+                step_result: dict[str, Any] = {}
+                step_errors: list[BaseException] = []
+
+                def _run_chunk() -> None:
+                    try:
+                        step_result["res"] = client.step_chunk(
+                            np.full((2, 3, 4), 0.5, dtype=np.float32)
+                        )
+                    except BaseException as exc:
+                        step_errors.append(exc)
+
+                chunk_thread = threading.Thread(target=_run_chunk, daemon=True)
+                chunk_thread.start()
+                self.assertTrue(handler.block_step_entered.wait(timeout=5.0))
+
+                # While step_chunk is blocked mid-chunk on owner thread (after step 1 of 3),
+                # System 2 observe() returns immediately with the live mid-chunk frame!
+                t0 = time.monotonic()
+                obs_snap = client.observe()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.0)
+                self.assertEqual(obs_snap["step_counts"], [1, 1])
+                self.assertEqual(len(obs_snap["observations"]), 2)
+                self.assertNotIn("rewards", obs_snap)
+                self.assertGreater(
+                    int(obs_snap["observations"][0]["vision"]["head_cam"]["color"][0, 0, 0]),
+                    200,
+                )
+
+                handler.block_step_release.set()
+                chunk_thread.join(timeout=5.0)
+                self.assertFalse(step_errors)
+                self.assertIn("res", step_result)
+        finally:
+            server.request_stop()
+            owner_thread.join(timeout=5.0)
+
+    def test_remote_task_env_isolation_subset_batching_and_validation(self) -> None:
+        handler = ObservableFakeSimHandler()
+        server, owner_thread = self._start_main_thread_server(handler)
+        try:
+            with SimClient(
+                server.url, request_timeout_s=5.0, status_fn=lambda *_a: None
+            ) as client:
+                spec = client.describe_task("align_blocks", env_cfg_type="single_arm")
+                client.create_session(
+                    task_name="align_blocks",
+                    env_cfg_type="single_arm",
+                    num_envs=2,
+                    mode="eval",
+                    max_steps=[1, 3],
+                )
+                rst = client.reset(seeds=[1, 2])
+                task_env = RemoteTaskEnv.from_reset_result(
+                    client,
+                    rst,
+                    action_type="joint",
+                    task_spec=spec,
+                    deploy_cfg={"env_cfg_type": "single_arm", "evaluation_id": "eval-1"},
+                )
+
+                # Restricted facade must NOT expose examiner controls or raw client
+                for forbidden in (
+                    "create_session",
+                    "close_session",
+                    "reset",
+                    "score",
+                    "finish",
+                    "abort",
+                    "client",
+                    "_client",
+                    "_sim_client",
+                ):
+                    self.assertFalse(hasattr(task_env, forbidden))
+
+                # Cached get_obs returns cloned copies so mutation cannot poison cache
+                obs0 = task_env.get_obs()
+                obs0["vision"]["head_cam"]["color"][:] = 0
+                obs0_again = task_env.get_obs()
+                self.assertEqual(int(obs0_again["vision"]["head_cam"]["color"][0, 0, 0]), 220)
+
+                # action_chunks validation reads robot_action_dim_info & action_type cleanly
+                act_dict = {
+                    "arm_joint_state": np.array([0.2, 0.2, 0.2], dtype=np.float32),
+                    "ee_joint_state": np.array([0.5], dtype=np.float32),
+                }
+                validate_action_chunk([act_dict], task_env)
+                validate_action_batch([[act_dict], [act_dict]], 2, task_env)
+
+                # Step 1: both envs active; env 0 hits max_steps=1 and finishes
+                task_env.take_action_batch([act_dict, act_dict], [0, 1])
+                self.assertEqual(task_env.get_running_env_idx_list(), [1])
+                self.assertFalse(task_env.is_episode_end())
+
+                # Step 2: only active subset [1] passed; RemoteTaskEnv fills None for done env 0
+                chunk_out = task_env.take_action_chunk_batch(
+                    [[act_dict, act_dict]],
+                    env_idx_list=[1],
+                    return_intermediate_obs=True,
+                )
+                self.assertTrue(task_env.is_episode_end())
+                self.assertEqual(task_env.get_running_env_idx_list(), [])
+                self.assertEqual(chunk_out["executed_steps"][1], 2)
+                self.assertEqual(len(chunk_out["intermediate_observations"]), 2)
+                client.finish()
+                client.close_session()
+        finally:
+            server.request_stop()
+            owner_thread.join(timeout=5.0)
+
+    def test_eval_runner_new_agent_py_and_tail_batch_padding(self) -> None:
+        handler = ObservableFakeSimHandler(eval_layout_ids=[10, 20, 30])
+        server, owner_thread = self._start_main_thread_server(handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                policy_dir = Path(tmpdir) / "my_dual_sys_agent"
+                policy_dir.mkdir(parents=True)
+                (policy_dir / "deploy.yml").write_text(
+                    "policy_name: my_dual_sys_agent\neval_batch: true\n",
+                    encoding="utf-8",
+                )
+                # Minimal 2-function agent.py (+ optional close_policy)
+                (policy_dir / "agent.py").write_text(
+                    "import numpy as np\n"
+                    "EVENTS = []\n"
+                    "def init_policy(cfg):\n"
+                    "    EVENTS.append(('init', cfg['task_name']))\n"
+                    "    return {'episodes': 0, 'action_val': 1.0}\n"
+                    "def eval_one_episode(TASK_ENV, ctx):\n"
+                    "    ctx['episodes'] += 1\n"
+                    "    live = TASK_ENV.observe()\n"
+                    "    assert 'vision' in live\n"
+                    "    while not TASK_ENV.is_episode_end():\n"
+                    "        ids = TASK_ENV.get_running_env_idx_list()\n"
+                    "        chunks = [np.full((2, 4), ctx['action_val'], dtype=np.float32) for _ in ids]\n"
+                    "        TASK_ENV.take_action_chunk_batch(chunks, ids)\n"
+                    "def close_policy(ctx):\n"
+                    "    EVENTS.append(('close', ctx['episodes']))\n",
+                    encoding="utf-8",
+                )
+
+                loaded = load_policy("my_dual_sys_agent", policy_root=tmpdir)
+                self.assertEqual(loaded.kind, "agent")
+                self.assertTrue(loaded.supports_batch)
+
+                result = EvalRunner().run(
+                    loaded,
+                    EvalRunConfig(
+                        sim_url=server.url,
+                        task_name="align_blocks",
+                        env_cfg_type="single_arm",
+                        num_envs=2,  # 3 layouts -> batches [10, 20] and [30 (+pad)]
+                        policy_root=tmpdir,
+                    ),
+                )
+                # Tail padding must NOT be double-counted!
+                self.assertEqual(result.policy_kind, "agent")
+                self.assertEqual(result.num_episodes, 3)
+                self.assertEqual([e["layout_id"] for e in result.episodes], [10, 20, 30])
+                self.assertEqual(result.success_count, 3)
+                self.assertAlmostEqual(result.success_rate, 1.0)
+                self.assertEqual(handler.last_reset_layout_ids, [[10, 20], [30, 30]])
+        finally:
+            server.request_stop()
+            owner_thread.join(timeout=5.0)
+
+    def test_eval_runner_legacy_model_deploy_zero_code_change(self) -> None:
+        handler = ObservableFakeSimHandler()
+        server, owner_thread = self._start_main_thread_server(handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                policy_dir = Path(tmpdir) / "legacy_act_like"
+                policy_dir.mkdir(parents=True)
+                (policy_dir / "deploy.yml").write_text(
+                    "policy_name: legacy_act_like\neval_batch: true\n",
+                    encoding="utf-8",
+                )
+                (policy_dir / "model.py").write_text(
+                    "import numpy as np\n"
+                    "class Model:\n"
+                    "    def __init__(self, cfg):\n"
+                    "        self.cfg = cfg\n"
+                    "        self.resets = 0\n"
+                    "        self.trial_ends = []\n"
+                    "        self.closed = False\n"
+                    "        self._cached_act = {'arm_joint_state': np.array([1.0, 1.0, 1.0], dtype=np.float32), 'ee_joint_state': np.array([1.0], dtype=np.float32)}\n"
+                    "    def reset(self):\n"
+                    "        self.resets += 1\n"
+                    "    def update_obs_batch(self, obs_list):\n"
+                    "        assert len(obs_list) >= 1\n"
+                    "    def get_action_batch(self, env_idx_list=None):\n"
+                    "        n = len(env_idx_list) if env_idx_list is not None else 1\n"
+                    "        return [[self._cached_act, self._cached_act] for _ in range(n)]\n"
+                    "    def on_trial_end(self, payload):\n"
+                    "        self.trial_ends.append(payload)\n"
+                    "    def close(self):\n"
+                    "        self.closed = True\n",
+                    encoding="utf-8",
+                )
+                # Standard legacy ACT-style deploy.py with zero modifications
+                (policy_dir / "deploy.py").write_text(
+                    "from XPolicyLab.utils.action_chunks import validate_action_batch\n"
+                    "def eval_one_episode(TASK_ENV, model_client):\n"
+                    "    raise NotImplementedError\n"
+                    "def eval_one_episode_batch(TASK_ENV, model_client):\n"
+                    "    model_client.call(func_name='prepare_case', obs={'task': TASK_ENV.task_name})\n"
+                    "    model_client.call(func_name='reset')\n"
+                    "    while not TASK_ENV.is_episode_end():\n"
+                    "        ids = TASK_ENV.get_running_env_idx_list()\n"
+                    "        if not ids:\n"
+                    "            break\n"
+                    "        obs_list = TASK_ENV.get_obs_batch(ids)\n"
+                    "        model_client.call(func_name='update_obs_batch', obs=obs_list)\n"
+                    "        actions = model_client.call(func_name='get_action_batch', obs=ids)\n"
+                    "        chunk_size = validate_action_batch(actions, len(ids), TASK_ENV)\n"
+                    "        for k in range(chunk_size):\n"
+                    "            step_acts = [env_a[k] for env_a in actions]\n"
+                    "            TASK_ENV.take_action_batch(step_acts, ids)\n"
+                    "            if TASK_ENV.is_episode_end() or k + 1 == chunk_size:\n"
+                    "                break\n"
+                    "            running = set(TASK_ENV.get_running_env_idx_list())\n"
+                    "            active = [i for i, e in enumerate(ids) if e in running]\n"
+                    "            actions = [actions[i] for i in active]\n"
+                    "            ids = [ids[i] for i in active]\n"
+                    "            if not ids:\n"
+                    "                break\n"
+                    "            model_client.call(func_name='update_obs_batch', obs=TASK_ENV.get_obs_batch(ids))\n"
+                    "    model_client.call(func_name='trial_end', obs={'done': True})\n",
+                    encoding="utf-8",
+                )
+
+                loaded = load_policy("legacy_act_like", policy_root=tmpdir)
+                self.assertEqual(loaded.kind, "legacy")
+                self.assertTrue(loaded.supports_batch)
+
+                result = EvalRunner().run(
+                    loaded,
+                    EvalRunConfig(
+                        sim_url=server.url,
+                        task_name="align_blocks",
+                        env_cfg_type="single_arm",
+                        num_envs=2,
+                        seeds=[101, 102],
+                        policy_root=tmpdir,
+                    ),
+                )
+                self.assertEqual(result.policy_kind, "legacy")
+                self.assertEqual(result.num_episodes, 2)
+                self.assertEqual(result.success_count, 2)
+                self.assertAlmostEqual(result.success_rate, 1.0)
+        finally:
+            server.request_stop()
+            owner_thread.join(timeout=5.0)
+
+    def test_local_model_client_routes_trial_end_and_isolates_results(self) -> None:
+        class _DummyModel:
+            def __init__(self) -> None:
+                self.arr = np.array([1.0, 2.0], dtype=np.float32)
+                self.ended: list[dict[str, Any]] = []
+
+            def reset(self) -> None:
+                pass
+
+            def get_action(self) -> list[dict[str, Any]]:
+                return [{"a": self.arr}]
+
+            def on_trial_end(self, payload: dict[str, Any]) -> str:
+                self.ended.append(payload)
+                return "ack"
+
+        m = _DummyModel()
+        mc = LocalModelClient(m)
+        self.assertIsNone(mc.call(func_name="prepare_case", obs={"x": 1}))
+        res = mc.call(func_name="get_action")
+        res[0]["a"][:] = 99.0
+        # Model's internal array must remain untouched
+        np.testing.assert_allclose(m.arr, [1.0, 2.0])
+        self.assertEqual(mc.call(func_name="trial_end", obs={"ok": True}), "ack")
+        self.assertEqual(m.ended, [{"ok": True}])
+
+    def test_policy_from_functions_single_env_fallback_observe(self) -> None:
+        # Legacy handler WITHOUT observe(): RemoteTaskEnv.observe() falls back to cache
+        handler = FakeSimHandler()
+        server, owner_thread = self._start_main_thread_server(handler)
+        try:
+            init_calls = 0
+            close_calls = 0
+
+            def _init(cfg: dict[str, Any]) -> dict[str, Any]:
+                nonlocal init_calls
+                init_calls += 1
+                return {"step_val": 1.0}
+
+            def _run(env: RemoteTaskEnv, ctx: dict[str, Any]) -> None:
+                obs = env.observe(fallback_to_cache=True)
+                self.assertIn("vision", obs)
+                while not env.is_episode_end():
+                    env.take_action(np.full((4,), ctx["step_val"], dtype=np.float32))
+
+            def _close(_ctx: dict[str, Any]) -> None:
+                nonlocal close_calls
+                close_calls += 1
+
+            pol = policy_from_functions(
+                "inline_agent",
+                init_policy=_init,
+                eval_one_episode=_run,
+                close_policy=_close,
+                supports_batch=False,
+            )
+            res = EvalRunner().run(
+                pol,
+                EvalRunConfig(
+                    sim_url=server.url,
+                    task_name="align_blocks",
+                    num_envs=4,  # capped to 1 because supports_batch=False
+                    seeds=[1, 2],
+                ),
+            )
+            self.assertEqual(init_calls, 1)
+            self.assertEqual(close_calls, 1)
+            self.assertEqual(res.num_episodes, 2)
+            self.assertEqual(res.success_count, 2)
+        finally:
+            server.request_stop()
+            owner_thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

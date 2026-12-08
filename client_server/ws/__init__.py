@@ -23,19 +23,41 @@ from client_server.ws.sim_service.client import (
     SimClientConfig,
 )
 from client_server.ws.sim_service.dispatcher import MainThreadDispatcher
+from client_server.ws.sim_service.eval_runner import (
+    EvalRunConfig,
+    EvalRunner,
+    EvalRunResult,
+)
 from client_server.ws.sim_service.messages import SimMessageType
-from client_server.ws.sim_service.protocol import SimEnvHandler
+from client_server.ws.sim_service.policy_loader import (
+    LoadedPolicy,
+    LocalModelClient,
+    load_policy,
+    policy_from_functions,
+)
+from client_server.ws.sim_service.protocol import (
+    ObservableSimEnvHandler,
+    SimEnvHandler,
+)
+from client_server.ws.sim_service.task_env import RemoteTaskEnv
 
 __all__ = [
     "AsyncSimClient",
     "ErrorCode",
+    "EvalRunConfig",
+    "EvalRunResult",
+    "EvalRunner",
     "Frame",
+    "LoadedPolicy",
+    "LocalModelClient",
     "MainThreadDispatcher",
     "MessageType",
+    "ObservableSimEnvHandler",
     "PolicyEvalClient",
     "PolicyEvalClientConfig",
     "PolicyServer",
     "PolicyServerConfig",
+    "RemoteTaskEnv",
     "RpcFrame",
     "ServerRestartedError",
     "SimClient",
@@ -46,6 +68,8 @@ __all__ = [
     "SimWsServer",
     "WsError",
     "WsModelClient",
+    "load_policy",
+    "policy_from_functions",
 ]
 
 
