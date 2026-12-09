@@ -370,12 +370,12 @@ with SimClient("ws://127.0.0.1:19100") as client:
     client.close_session()
 ```
 
-### 2. 新策略与复杂 Agent 接入规范（`agent.py` 极简两函数契约）
+### 2. 新策略与复杂 Agent 接入规范（`eval_policy.py` 极简两函数契约）
 
-新策略和复杂多系统 AgentLoop 不再强制拆写 `model.py` 或启动 `PolicyServer`，只需在 `policy/<POLICY>/agent.py` 中实现两个核心函数（外加可选清理函数 `close_policy(ctx)`）：
+新策略和复杂多系统 AgentLoop 不再强制拆写 `model.py` 或启动 `PolicyServer`，只需在 `policy/<POLICY>/eval_policy.py`（亦可在 `deploy.yml` 中通过 `entry_file` 指定自定义入口文件名）中实现两个核心函数（外加可选清理函数 `close_policy(ctx)`）：
 
 ```python
-# policy/<POLICY>/agent.py
+# policy/<POLICY>/eval_policy.py
 def init_policy(cfg: dict):
     # 开考前仅调用 1 次：加载模型权重、初始化 System 1/2、或连接外部 vLLM / API
     return ctx
@@ -399,12 +399,12 @@ def close_policy(ctx):  # 可选：退出前释放显存、子进程或连接
 
 ### 3. 统一评测运行器（`EvalRunner`）与老策略零改兼容
 
-`EvalRunner` 可对接任意实现了 `SimWsServer` 的环境后端：自动识别 `policy/<POLICY>/agent.py`，若为存量 `model.py` + `deploy.py` 策略则自动在策略进程内套上 `LocalModelClient` 兼容运行（无需修改老策略代码，省去多余的 `PolicyServer` 转发）：
+`EvalRunner` 可对接任意实现了 `SimWsServer` 的环境后端：自动识别 `policy/<POLICY>/eval_policy.py`，若为存量 `model.py` + `deploy.py` 策略则自动在策略进程内套上 `LocalModelClient` 兼容运行（无需修改老策略代码，省去多余的 `PolicyServer` 转发）：
 
 ```bash
 python -m client_server.ws.sim_service.eval_runner \
   --url ws://127.0.0.1:19100 \
-  --policy <策略名或 agent.py 路径> \
+  --policy <策略名或 eval_policy.py 路径> \
   --task align_blocks \
   --env-cfg-type arx_x5 \
   --num-envs 4 \

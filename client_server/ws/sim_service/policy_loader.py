@@ -1,6 +1,6 @@
-"""Unified policy loading: new ``agent.py`` contract + legacy ``model.py``/``deploy.py`` compatibility.
+"""Unified policy loading: new ``eval_policy.py`` contract + legacy ``model.py``/``deploy.py`` compatibility.
 
-New policy contract (minimal 2-function interface in ``policy/<POLICY>/agent.py``):
+New policy contract (minimal 2-function interface in ``policy/<POLICY>/eval_policy.py``):
 - ``init_policy(cfg: dict) -> ctx``: called once per evaluation run.
 - ``eval_one_episode(TASK_ENV, ctx) -> None``: called once per episode/batch.
 - Optional ``eval_one_episode_batch(TASK_ENV, ctx)`` (if omitted when
@@ -25,6 +25,9 @@ from typing import Any, Literal
 import yaml
 
 from client_server.ws.sim_service.task_env import clone_obs_data
+
+
+DEFAULT_EVAL_POLICY_FILE = "eval_policy.py"
 
 
 def _default_policy_root() -> Path:
@@ -135,10 +138,10 @@ class LocalModelClient:
 
 @dataclass
 class LoadedPolicy:
-    """Normalized lifecycle handle for either a new ``agent.py`` or legacy policy."""
+    """Normalized lifecycle handle for either a new ``eval_policy.py`` or legacy policy."""
 
     name: str
-    kind: Literal["agent", "legacy"]
+    kind: Literal["eval_policy", "legacy"]
     init_fn: Callable[[dict[str, Any]], Any]
     run_episode_fn: Callable[[Any, Any], None]
     run_episode_batch_fn: Callable[[Any, Any], None] | None = None
@@ -186,7 +189,7 @@ def policy_from_functions(
         raise TypeError("close_policy must be callable or None")
     return LoadedPolicy(
         name=name,
-        kind="agent",
+        kind="eval_policy",
         init_fn=init_policy,
         run_episode_fn=eval_one_episode,
         run_episode_batch_fn=eval_one_episode_batch,
@@ -196,7 +199,7 @@ def policy_from_functions(
     )
 
 
-def _loaded_policy_from_agent_module(
+def _loaded_policy_from_eval_module(
     name: str,
     module: ModuleType,
     *,
@@ -207,11 +210,11 @@ def _loaded_policy_from_agent_module(
     run_fn = getattr(module, "eval_one_episode", None)
     if not callable(init_fn):
         raise AttributeError(
-            f"agent module for {name!r} must define callable init_policy(cfg)"
+            f"eval_policy module for {name!r} must define callable init_policy(cfg)"
         )
     if not callable(run_fn):
         raise AttributeError(
-            f"agent module for {name!r} must define callable eval_one_episode(TASK_ENV, ctx)"
+            f"eval_policy module for {name!r} must define callable eval_one_episode(TASK_ENV, ctx)"
         )
     batch_fn = getattr(module, "eval_one_episode_batch", None)
     if batch_fn is not None and not callable(batch_fn):
@@ -235,7 +238,7 @@ def _loaded_policy_from_agent_module(
 
     return LoadedPolicy(
         name=name,
-        kind="agent",
+        kind="eval_policy",
         init_fn=init_fn,
         run_episode_fn=run_fn,
         run_episode_batch_fn=batch_fn,
@@ -305,20 +308,29 @@ def _loaded_policy_from_legacy_modules(
     )
 
 
+def _resolve_entry_file(policy_dir: Path, entry_name: str) -> Path:
+    candidate = (policy_dir / entry_name).resolve()
+    root_resolved = policy_dir.resolve()
+    if root_resolved != candidate and root_resolved not in candidate.parents:
+        raise ValueError(f"entry_file {entry_name!r} must stay within {policy_dir}")
+    return candidate
+
+
 def load_policy(
     policy: str | Path | LoadedPolicy,
     *,
     deploy_cfg: Mapping[str, Any] | None = None,
     policy_root: str | Path | None = None,
-    prefer_agent: bool = True,
+    prefer_eval_policy: bool = True,
     snapshot_legacy_results: bool = True,
 ) -> LoadedPolicy:
     """Resolve and load a policy by ``LoadedPolicy``, file path, or policy name.
 
     Resolution order for a policy name under ``policy_root`` (defaults to
     ``XPolicyLab/policy``):
-    1. ``policy/<name>/agent.py`` (new unified contract: ``init_policy`` +
-       ``eval_one_episode``), unless ``prefer_agent=False``.
+    1. ``policy/<name>/eval_policy.py`` (or ``entry_file`` in ``deploy.yml``;
+       minimal 2-function contract: ``init_policy`` + ``eval_one_episode``),
+       unless ``prefer_eval_policy=False``.
     2. Legacy ``policy/<name>/model.py`` + ``policy/<name>/deploy.py`` wrapped
        in :class:`LocalModelClient` with zero code modification.
     """
@@ -329,10 +341,10 @@ def load_policy(
     if candidate_path.suffix == ".py" and candidate_path.is_file():
         base_cfg = _load_deploy_yml(candidate_path.parent)
         mod = _load_module_from_file(
-            f"_xpl_agent_{candidate_path.stem}_{abs(hash(candidate_path.resolve()))}",
+            f"_xpl_eval_policy_{candidate_path.stem}_{abs(hash(candidate_path.resolve()))}",
             candidate_path,
         )
-        return _loaded_policy_from_agent_module(
+        return _loaded_policy_from_eval_module(
             candidate_path.stem,
             mod,
             base_cfg=base_cfg,
@@ -351,20 +363,32 @@ def load_policy(
     base_cfg = _load_deploy_yml(policy_dir)
     use_package_import = policy_root is None
 
-    agent_file = policy_dir / "agent.py"
-    if prefer_agent and agent_file.is_file():
-        if use_package_import:
-            mod = importlib.import_module(f"XPolicyLab.policy.{policy_name}.agent")
+    merged_preview = dict(base_cfg)
+    if deploy_cfg:
+        merged_preview.update(deploy_cfg)
+    raw_entry = merged_preview.get("entry_file")
+    entry_name = str(raw_entry).strip() if raw_entry else DEFAULT_EVAL_POLICY_FILE
+    entry_file = _resolve_entry_file(policy_dir, entry_name)
+
+    if prefer_eval_policy and entry_file.is_file():
+        if use_package_import and entry_file.parent == policy_dir.resolve() and entry_file.suffix == ".py":
+            mod = importlib.import_module(
+                f"XPolicyLab.policy.{policy_name}.{entry_file.stem}"
+            )
         else:
             mod = _load_module_from_file(
-                f"_xpl_agent_{policy_name}_{abs(hash(agent_file.resolve()))}",
-                agent_file,
+                f"_xpl_eval_policy_{policy_name}_{abs(hash(entry_file))}",
+                entry_file,
             )
-        return _loaded_policy_from_agent_module(
+        return _loaded_policy_from_eval_module(
             policy_name,
             mod,
             base_cfg=base_cfg,
             override_cfg=deploy_cfg,
+        )
+    if raw_entry and prefer_eval_policy:
+        raise FileNotFoundError(
+            f"declared entry_file {entry_name!r} not found under {policy_dir}"
         )
 
     model_file = policy_dir / "model.py"
@@ -392,5 +416,6 @@ def load_policy(
         )
 
     raise FileNotFoundError(
-        f"policy {policy_name!r} under {policy_dir} has neither agent.py nor legacy model.py + deploy.py"
+        f"policy {policy_name!r} under {policy_dir} has neither {DEFAULT_EVAL_POLICY_FILE} "
+        "nor legacy model.py + deploy.py"
     )

@@ -1420,19 +1420,19 @@ class TestLockFreeObserveAndEvalRunner(unittest.TestCase):
             server.request_stop()
             owner_thread.join(timeout=5.0)
 
-    def test_eval_runner_new_agent_py_and_tail_batch_padding(self) -> None:
+    def test_eval_runner_new_eval_policy_py_and_tail_batch_padding(self) -> None:
         handler = ObservableFakeSimHandler(eval_layout_ids=[10, 20, 30])
         server, owner_thread = self._start_main_thread_server(handler)
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
-                policy_dir = Path(tmpdir) / "my_dual_sys_agent"
+                policy_dir = Path(tmpdir) / "my_dual_sys_policy"
                 policy_dir.mkdir(parents=True)
                 (policy_dir / "deploy.yml").write_text(
-                    "policy_name: my_dual_sys_agent\neval_batch: true\n",
+                    "policy_name: my_dual_sys_policy\neval_batch: true\n",
                     encoding="utf-8",
                 )
-                # Minimal 2-function agent.py (+ optional close_policy)
-                (policy_dir / "agent.py").write_text(
+                # Minimal 2-function eval_policy.py (+ optional close_policy)
+                (policy_dir / "eval_policy.py").write_text(
                     "import numpy as np\n"
                     "EVENTS = []\n"
                     "def init_policy(cfg):\n"
@@ -1451,8 +1451,8 @@ class TestLockFreeObserveAndEvalRunner(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                loaded = load_policy("my_dual_sys_agent", policy_root=tmpdir)
-                self.assertEqual(loaded.kind, "agent")
+                loaded = load_policy("my_dual_sys_policy", policy_root=tmpdir)
+                self.assertEqual(loaded.kind, "eval_policy")
                 self.assertTrue(loaded.supports_batch)
 
                 result = EvalRunner().run(
@@ -1466,7 +1466,7 @@ class TestLockFreeObserveAndEvalRunner(unittest.TestCase):
                     ),
                 )
                 # Tail padding must NOT be double-counted!
-                self.assertEqual(result.policy_kind, "agent")
+                self.assertEqual(result.policy_kind, "eval_policy")
                 self.assertEqual(result.num_episodes, 3)
                 self.assertEqual([e["layout_id"] for e in result.episodes], [10, 20, 30])
                 self.assertEqual(result.success_count, 3)

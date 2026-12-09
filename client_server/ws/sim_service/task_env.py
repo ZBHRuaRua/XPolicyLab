@@ -1,6 +1,6 @@
 """Restricted single-episode environment shell (``RemoteTaskEnv``) for evaluation.
 
-Passed as ``TASK_ENV`` to both new ``agent.py`` policies and legacy ``deploy.py``
+Passed as ``TASK_ENV`` to both new ``eval_policy.py`` policies and legacy ``deploy.py``
 loops. Hides session/reset/scoring/finish controls and underlying client handles,
 serves cached observations with zero extra network round-trips, and maps active
 slot subsets onto batch ``SimClient.step()`` / ``step_chunk()`` calls.

@@ -5,7 +5,7 @@ mock servers, or real-robot servers) while keeping examiner authority
 (``create_session`` / ``reset`` / ``finish`` / scoring) outside the policy.
 
 Supports both:
-- New ``agent.py`` policies (``init_policy(cfg)`` + ``eval_one_episode(TASK_ENV, ctx)``)
+- New ``eval_policy.py`` policies (``init_policy(cfg)`` + ``eval_one_episode(TASK_ENV, ctx)``)
 - Legacy ``model.py`` + ``deploy.py`` adapters via :class:`LocalModelClient`
 """
 
@@ -50,7 +50,7 @@ class EvalRunConfig:
     eval_batch: bool | None = None
     policy_cfg: dict[str, Any] = field(default_factory=dict)
     policy_root: str | Path | None = None
-    prefer_agent: bool = True
+    prefer_eval_policy: bool = True
 
 
 @dataclass
@@ -160,7 +160,7 @@ class EvalRunner:
             policy,
             deploy_cfg=config.policy_cfg,
             policy_root=config.policy_root,
-            prefer_agent=config.prefer_agent,
+            prefer_eval_policy=config.prefer_eval_policy,
         )
         evaluation_id = config.evaluation_id or f"eval-{uuid4().hex[:12]}"
 
@@ -389,7 +389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--policy",
         required=True,
-        help="Policy name under policy/ or path to an agent.py file",
+        help="Policy name under policy/ or path to an eval_policy.py file",
     )
     parser.add_argument("--task", required=True, help="Task name / selector")
     parser.add_argument("--env-cfg-type", dest="env_cfg_type", default=None)

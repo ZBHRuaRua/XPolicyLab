@@ -369,12 +369,12 @@ with SimClient("ws://127.0.0.1:19100") as client:
     client.close_session()
 ```
 
-### 2. Next-Gen Policies (`agent.py` Minimal 2-Function Contract)
+### 2. Next-Gen Policies (`eval_policy.py` Minimal 2-Function Contract)
 
-New policies and multi-system AgentLoops no longer need to split out `model.py` or launch a `PolicyServer`. Put a single `policy/<POLICY>/agent.py` implementing two functions (plus an optional `close_policy(ctx)` cleanup hook):
+New policies and multi-system AgentLoops no longer need to split out `model.py` or launch a `PolicyServer`. Put a single `policy/<POLICY>/eval_policy.py` (or declare `entry_file` in `deploy.yml`) implementing two functions (plus an optional `close_policy(ctx)` cleanup hook):
 
 ```python
-# policy/<POLICY>/agent.py
+# policy/<POLICY>/eval_policy.py
 def init_policy(cfg: dict):
     # Called ONCE before episodes start: load weights, spin up System 1/2, or connect to vLLM/API
     return ctx
@@ -398,12 +398,12 @@ The examiner passes a restricted single-episode shell (`RemoteTaskEnv`) as `TASK
 
 ### 3. Unified Evaluation (`EvalRunner`) & Legacy Compatibility
 
-`EvalRunner` drives any backend serving `SimWsServer`. It loads `policy/<POLICY>/agent.py` automatically, and for existing `model.py` + `deploy.py` adapters it automatically wraps `Model` with `LocalModelClient` in-process (zero code changes to legacy adapters, no `PolicyServer` hop):
+`EvalRunner` drives any backend serving `SimWsServer`. It loads `policy/<POLICY>/eval_policy.py` automatically, and for existing `model.py` + `deploy.py` adapters it automatically wraps `Model` with `LocalModelClient` in-process (zero code changes to legacy adapters, no `PolicyServer` hop):
 
 ```bash
 python -m client_server.ws.sim_service.eval_runner \
   --url ws://127.0.0.1:19100 \
-  --policy <POLICY_OR_PATH_TO_AGENT_PY> \
+  --policy <POLICY_OR_PATH_TO_EVAL_POLICY_PY> \
   --task align_blocks \
   --env-cfg-type arx_x5 \
   --num-envs 4 \
