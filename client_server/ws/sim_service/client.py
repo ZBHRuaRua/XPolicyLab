@@ -76,7 +76,7 @@ def _serialize_max_steps_arg(
 class SimClientConfig:
     url: str
     connect_timeout_s: float = 30.0
-    request_timeout_s: float = 180.0
+    request_timeout_s: float = 600.0
     handshake_timeout_s: float = 30.0
     max_connect_attempts: int = 60
     connect_retry_delay_s: float = 2.0
@@ -149,6 +149,14 @@ class AsyncSimClient:
 
     async def close(self) -> None:
         await self._rpc.close()
+
+    async def __aenter__(self) -> AsyncSimClient:
+        if not self.is_connected:
+            await self.connect(handshake=True)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
 
     async def capabilities(self) -> dict[str, Any]:
         resp = await self._rpc.request(SimMessageType.CAPABILITIES.value, {})
@@ -473,7 +481,7 @@ class SimClient:
         url: str,
         *,
         connect_timeout_s: float = 30.0,
-        request_timeout_s: float = 180.0,
+        request_timeout_s: float = 600.0,
         handshake_timeout_s: float = 30.0,
         max_connect_attempts: int = 60,
         connect_retry_delay_s: float = 2.0,

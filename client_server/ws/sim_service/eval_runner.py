@@ -44,7 +44,7 @@ class EvalRunConfig:
     record_video: bool = False
     output_subdir: str | None = None
     auth_token: str | None = None
-    request_timeout_s: float = 180.0
+    request_timeout_s: float = 600.0
     force_session: bool = False
     evaluation_id: str | None = None
     eval_batch: bool | None = None
